@@ -1,11 +1,12 @@
 /**
  * Run one Paperclip heartbeat through the Antigravity CLI.
  *
- * Flow: resolve workspace cwd → build the Paperclip env → decide auth mode
- * (Google account with proactive + reactive Gemini API key fallback in Auto
- * mode) → decide whether the stored conversation can be resumed → assemble the
- * prompt → spawn agy with `--output-format stream-json` → parse the NDJSON →
- * map to an AdapterExecutionResult.
+ * Flow: resolve workspace cwd → build Paperclip env → resolve orthogonal auth,
+ * fallback, and low-cost preferences (per-agent overriding global defaults) →
+ * sync live CLI parameters & models → start local loopback Gemini proxy when
+ * low-cost mode (`flex` / `batch` / `auto`) is active on a Gemini API turn →
+ * spawn agy with `--input-format stream-json --output-format stream-json` →
+ * parse NDJSON → map to an AdapterExecutionResult.
  */
 
 import {
@@ -36,18 +37,30 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { buildAgyArgs, buildAgyStdinPayload, describeAgyArgs } from "./args.js";
+import { getAgyCliCapabilities, stripEffortSuffix } from "./cli-capabilities.js";
 import {
   applyConfiguredEnv,
   hasSettingsArg,
-  isApiFallbackDisabled,
   parseExtraArgs,
-  resolveAgyModelProvider,
   resolveApiFallbackModel,
+  resolveEffectiveAgentPreferences,
   resolveGeminiApiKey,
   type AgyAuthMode,
+  type AgyLowCostMode,
 } from "./config-env.js";
 import { ADAPTER_TYPE } from "./constants.js";
-import { inferModelProvider, DEFAULT_AGY_MODEL } from "./models.js";
+import {
+  startGeminiLowCostProxy,
+  type GeminiProxyLease,
+  type GeminiProxyStats,
+} from "./gemini-proxy.js";
+import {
+  DEFAULT_AGY_MODEL,
+  discoverAgyModelCatalog,
+  inferModelProvider,
+  pickLiveGeminiApiEquivalent,
+  type AgyModelCatalog,
+} from "./models.js";
 import {
   detectAgyAuthRequired,
   detectAgyQuotaExhausted,
@@ -119,6 +132,21 @@ function applyWakeEnv(env: Record<string, string>, context: Record<string, unkno
   if (wakePayloadJson) env.PAPERCLIP_WAKE_PAYLOAD_JSON = wakePayloadJson;
 }
 
+function resolveReportedServiceTier(
+  authMode: AgyAuthMode,
+  lowCostMode: AgyLowCostMode,
+  proxyStats: GeminiProxyStats | null,
+): string | undefined {
+  if (authMode !== "gemini") return undefined;
+  if (proxyStats) {
+    if (proxyStats.batchTurns > 0) return "batch";
+    if (proxyStats.flexTurns > 0) return "flex";
+  }
+  if (lowCostMode === "batch") return "batch";
+  if (lowCostMode === "flex" || lowCostMode === "auto") return "flex";
+  return "standard";
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn } = ctx;
 
@@ -129,10 +157,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
 
   const command = asString(config.command, "agy");
-  const modelProvider = resolveAgyModelProvider(config);
   const configuredModel = asString(config.model, DEFAULT_AGY_MODEL).trim();
-  const configuredFallbackModel = asString(config.fallbackModel, "").trim();
   const effort = asString(config.effort, "").trim();
+  const mode = asString(config.mode, "").trim();
   const agyAgent = asString(config.agyAgent, "").trim();
   const sandbox = asBoolean(config.sandbox, false);
   const disableSlashCommands = asBoolean(config.disableSlashCommands, false);
@@ -149,8 +176,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const workspaceRepoRef = asString(workspaceContext.repoRef, "");
   const configuredCwd = asString(config.cwd, "");
 
-  // An explicit config cwd wins over the bare agent-home fallback, matching the
-  // first-party local adapters.
   const useConfiguredInsteadOfAgentHome =
     workspaceSource === "agent_home" && configuredCwd.length > 0;
   const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
@@ -161,15 +186,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 
   // ── Skills ────────────────────────────────────────────────────────────────
-  // The heartbeat runner does not call syncSkills before a run; it puts the
-  // agent's runtime skill entries in config.paperclipRuntimeSkills and expects
-  // the adapter to materialize them here. So reconcile the skill root first,
-  // then decide whether to pass it to agy.
-  //
-  // In "agent" scope the skills live outside the workspace, so the run needs a
-  // second --add-dir to see them. The directory is only added when it actually
-  // exists: agy rejects an --add-dir pointing at nothing, and an agent with no
-  // skills at all has no such directory.
   let skillRoot = resolveAgySkillRoot({ config, agentId: agent.id });
   let skillsAddDir: string | null = null;
   if (skillRoot.addDir && !executionTargetIsRemote) {
@@ -225,21 +241,36 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   });
   applyConfiguredEnv(env, config);
 
-  // ── Auth mode & proactive quota fallback ──────────────────────────────────
+  // ── Orthogonal auth, fallback, low-cost, and live CLI capability sync ─────
   const hostEnv = executionTargetIsRemote ? {} : process.env;
-  const hasGeminiApiKey = resolveGeminiApiKey(env, hostEnv) !== null;
-  const envFallbackModel = asString(
-    env.AGY_FALLBACK_MODEL ?? hostEnv.AGY_FALLBACK_MODEL,
-    "",
-  ).trim();
+  const prefs = resolveEffectiveAgentPreferences(config, { env, hostEnv });
+  const geminiApiKey = resolveGeminiApiKey(env, hostEnv);
+  const hasGeminiApiKey = geminiApiKey !== null;
   const fallbackAllowed =
-    modelProvider === "" &&
+    prefs.authMethod === "account" &&
+    prefs.fallbackToGeminiApiKey &&
     hasGeminiApiKey &&
-    !isApiFallbackDisabled(env, hostEnv) &&
     !hasSettingsArg(extraArgs);
   const quotaBucket = classifyQuotaBucket(configuredModel);
 
-  let initialAuthMode: AgyAuthMode = modelProvider === "gemini" ? "gemini" : "account";
+  const cliCaps = executionTargetIsRemote
+    ? null
+    : await getAgyCliCapabilities(command, { env: { ...hostEnv, ...env } });
+
+  let cachedCatalog: AgyModelCatalog | null = null;
+  const getLiveCatalog = async (): Promise<AgyModelCatalog | null> => {
+    if (executionTargetIsRemote) return null;
+    if (!cachedCatalog) {
+      cachedCatalog = await discoverAgyModelCatalog({
+        command,
+        geminiApiKey,
+        env: { ...hostEnv, ...env },
+      }).catch(() => null);
+    }
+    return cachedCatalog;
+  };
+
+  let initialAuthMode: AgyAuthMode = prefs.authMethod;
   let proactiveFallbackReason: string | null = null;
 
   if (fallbackAllowed && !executionTargetIsRemote) {
@@ -254,17 +285,25 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
   }
 
-  const resolveModelForMode = (mode: AgyAuthMode): { model: string; remapped: boolean } => {
-    if (mode === "account") {
+  const resolveModelForMode = async (
+    targetMode: AgyAuthMode,
+  ): Promise<{ model: string; remapped: boolean }> => {
+    if (targetMode === "account") {
       return { model: configuredModel, remapped: false };
     }
+    const catalog = await getLiveCatalog();
     return resolveApiFallbackModel(configuredModel, {
-      configuredFallbackModel,
-      envFallbackModel,
+      configuredFallbackModel: asString(config.fallbackModel, "").trim(),
+      envFallbackModel: prefs.fallbackModel,
+      liveGeminiApiModelIds: catalog?.geminiApiModelIds,
+      pickLiveEquivalent: catalog
+        ? (requested) =>
+            pickLiveGeminiApiEquivalent(requested, catalog.geminiApiModelIds, catalog.effortLevels)
+        : undefined,
     });
   };
 
-  const initialModelChoice = resolveModelForMode(initialAuthMode);
+  const initialModelChoice = await resolveModelForMode(initialAuthMode);
   if (proactiveFallbackReason) {
     await onLog(
       "stdout",
@@ -277,7 +316,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   } else if (initialAuthMode === "gemini" && initialModelChoice.remapped) {
     await onLog(
       "stdout",
-      `[paperclip] Model "${configuredModel}" is unavailable on the Gemini API key backend; using "${initialModelChoice.model}".\n`,
+      `[paperclip] Model "${configuredModel}" is unavailable on the live Gemini API catalog; using "${initialModelChoice.model}".\n`,
+    );
+  }
+
+  if (initialAuthMode === "account" && prefs.lowCostMode !== "off") {
+    await onLog(
+      "stdout",
+      `[paperclip] Low-cost mode "${prefs.lowCostMode}" is configured (applies automatically whenever executing via Gemini API key; Google account subscription runs on plan quota).\n`,
     );
   }
 
@@ -289,13 +335,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const storedAuthMode = asString(runtimeSessionParams.authMode, "");
   const storedRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
 
-  // An agy conversation is bound to both the directory and backend auth mode it
-  // was created under. Legacy rows without authMode were created under Google
-  // account auth (when modelProvider wasn't explicitly "gemini").
   const effectiveStoredAuthMode: AgyAuthMode | "" =
     storedAuthMode === "gemini" || storedAuthMode === "account"
       ? storedAuthMode
-      : modelProvider === "gemini"
+      : prefs.authMethod === "gemini"
         ? ""
         : "account";
   const authModeMatches =
@@ -342,66 +385,128 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     attemptModel: string,
     built: Awaited<ReturnType<typeof buildAgyPrompt>>,
   ) => {
-    const commandNotes = [
-      ...describeAgyArgs({
-        cwd: effectiveExecutionCwd,
-        sandbox,
-        timeoutSec,
-        skillsAddDir,
-        useStdin: true,
-        authMode: attemptAuthMode,
-      }),
-      ...built.notes,
-    ];
+    const attemptEnv: Record<string, string> = { ...env };
+    let proxyLease: GeminiProxyLease | null = null;
 
-    const args = buildAgyArgs({
-      prompt: built.prompt,
-      conversationId: resumeConversationId,
-      model: attemptModel,
-      effort,
-      cwd: effectiveExecutionCwd,
-      skillsAddDir,
-      sandbox,
-      disableSlashCommands,
-      agyAgent,
-      timeoutSec,
-      authMode: attemptAuthMode,
-      extraArgs,
-      useStdin: true,
-    });
-    const stdinPayload = buildAgyStdinPayload(built.prompt);
+    if (attemptAuthMode === "gemini" && prefs.lowCostMode !== "off") {
+      if (executionTargetIsRemote) {
+        await onLog(
+          "stdout",
+          `[paperclip] Low-cost mode "${prefs.lowCostMode}" requires local loopback proxying and is skipped on remote execution targets.\n`,
+        );
+      } else {
+        // Warn if Batch mode is requested for a model whose live metadata lacks batchGenerateContent
+        if (prefs.lowCostMode === "batch") {
+          const catalog = await getLiveCatalog();
+          const baseId = stripEffortSuffix(
+            attemptModel,
+            cliCaps?.effortLevels ?? catalog?.effortLevels,
+          ).toLowerCase();
+          const meta = catalog?.apiMetadataByBaseId.get(baseId);
+          if (meta && !meta.supportsBatch) {
+            await onLog(
+              "stdout",
+              `[paperclip] Warning: live Gemini API metadata indicates "${meta.id}" does not advertise batchGenerateContent support.\n`,
+            );
+          }
+        }
 
-    if (onMeta) {
-      await onMeta({
-        adapterType: ADAPTER_TYPE,
-        command,
-        cwd: effectiveExecutionCwd,
-        commandNotes,
-        commandArgs: args,
-        env: buildInvocationEnvForLogs(env),
-        prompt: built.prompt,
-        promptMetrics: built.promptMetrics,
-        context,
-      });
+        const upstreamBaseUrl =
+          attemptEnv.GOOGLE_GEMINI_BASE_URL?.trim() ||
+          hostEnv.GOOGLE_GEMINI_BASE_URL?.trim() ||
+          undefined;
+        proxyLease = await startGeminiLowCostProxy({
+          mode: prefs.lowCostMode,
+          upstreamBaseUrl,
+          batchTurnTimeoutSec: prefs.batchTurnTimeoutSec,
+          batchCoalesceMs: prefs.batchCoalesceMs,
+          flexMaxRetries: prefs.flexMaxRetries,
+          onLog: (msg) => onLog("stdout", msg),
+        });
+        attemptEnv.GOOGLE_GEMINI_BASE_URL = proxyLease.baseUrl;
+        await onLog(
+          "stdout",
+          `[paperclip] Gemini low-cost mode "${prefs.lowCostMode}" (strictly 50% off) active via local proxy ${proxyLease.baseUrl}.\n`,
+        );
+      }
     }
 
-    const proc = await runAdapterExecutionTargetProcess(runId, executionTarget, command, args, {
-      cwd,
-      env,
-      stdin: stdinPayload,
-      timeoutSec,
-      graceSec,
-      onSpawn,
-      onLog,
-      onRuntimeProgress: ctx.onRuntimeProgress,
-    });
+    try {
+      const commandNotes = [
+        ...describeAgyArgs({
+          cwd: effectiveExecutionCwd,
+          sandbox,
+          timeoutSec,
+          skillsAddDir,
+          useStdin: true,
+          authMode: attemptAuthMode,
+        }),
+        ...(proxyLease
+          ? [
+              `Routed Gemini API calls through local low-cost proxy (${prefs.lowCostMode}, strictly 50% off).`,
+            ]
+          : []),
+        ...built.notes,
+      ];
 
-    return {
-      proc,
-      parsed: parseAgyJsonl(proc.stdout),
-      authMode: attemptAuthMode,
-      model: attemptModel,
-    };
+      const args = buildAgyArgs({
+        prompt: built.prompt,
+        conversationId: resumeConversationId,
+        model: attemptModel,
+        effort,
+        mode,
+        validEffortLevels: cliCaps?.effortLevels,
+        validModes: cliCaps?.modes,
+        cwd: effectiveExecutionCwd,
+        skillsAddDir,
+        sandbox,
+        disableSlashCommands,
+        agyAgent,
+        timeoutSec,
+        authMode: attemptAuthMode,
+        extraArgs,
+        useStdin: true,
+      });
+      const stdinPayload = buildAgyStdinPayload(built.prompt);
+
+      if (onMeta) {
+        await onMeta({
+          adapterType: ADAPTER_TYPE,
+          command,
+          cwd: effectiveExecutionCwd,
+          commandNotes,
+          commandArgs: args,
+          env: buildInvocationEnvForLogs(attemptEnv),
+          prompt: built.prompt,
+          promptMetrics: built.promptMetrics,
+          context,
+        });
+      }
+
+      const proc = await runAdapterExecutionTargetProcess(runId, executionTarget, command, args, {
+        cwd,
+        env: attemptEnv,
+        stdin: stdinPayload,
+        timeoutSec,
+        graceSec,
+        onSpawn,
+        onLog,
+        onRuntimeProgress: ctx.onRuntimeProgress,
+      });
+
+      const statsSnapshot: GeminiProxyStats | null = proxyLease ? { ...proxyLease.stats } : null;
+      return {
+        proc,
+        parsed: parseAgyJsonl(proc.stdout),
+        authMode: attemptAuthMode,
+        model: attemptModel,
+        proxyStats: statsSnapshot,
+      };
+    } finally {
+      if (proxyLease) {
+        await proxyLease.close();
+      }
+    }
   };
 
   type Attempt = Awaited<ReturnType<typeof runAttempt>>;
@@ -431,8 +536,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       attempt.model && attempt.model !== DEFAULT_AGY_MODEL ? attempt.model : null;
     const provider = inferModelProvider(resolvedModel ?? "gemini");
 
-    // Resume falls back to the stored conversation id only on a first attempt;
-    // after a retry the old id is known-stale.
     const resolvedConversationId =
       parsed.conversationId ?? (isRetry ? null : conversationId || null);
     const sessionParams = resolvedConversationId
@@ -464,6 +567,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         : null;
 
     const billingType = attempt.authMode === "gemini" ? ("api" as const) : ("subscription" as const);
+    const serviceTier = resolveReportedServiceTier(
+      attempt.authMode,
+      prefs.lowCostMode,
+      attempt.proxyStats,
+    );
+    const pricingContext = serviceTier ? { serviceTier } : undefined;
 
     if (proc.timedOut) {
       return {
@@ -482,6 +591,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         biller: "google",
         model: resolvedModel,
         billingType,
+        ...(pricingContext ? { pricingContext } : {}),
         resultJson: buildResultJson(parsed, proc.stdout, proc.stderr),
       };
     }
@@ -505,8 +615,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       errorCode: failed ? classifyErrorCode() : null,
       errorFamily: failed ? errorFamily : null,
       usage: parsed.usage,
-      // agy's result event totals the whole invocation, so these are per-run
-      // numbers and must not be deltaed against the previous run.
       usageBasis: "per_run",
       sessionId: resolvedConversationId,
       sessionParams,
@@ -515,10 +623,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       biller: "google",
       model: resolvedModel,
       billingType,
+      ...(pricingContext ? { pricingContext } : {}),
       resultJson: buildResultJson(parsed, proc.stdout, proc.stderr),
       summary: parsed.summary,
-      // Drop a conversation id that could not be recovered so the next
-      // heartbeat starts clean instead of retrying a dead handle.
       clearSession: failed && resolvedConversationId === null && storedConversationId.length > 0,
     };
   };
@@ -548,8 +655,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     return freshBuiltCache;
   };
 
-  // A resume that failed because the conversation is gone is worth exactly one
-  // retry from scratch; anything else is a real failure to report.
   if (
     conversationId &&
     !latest.proc.timedOut &&
@@ -564,9 +669,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     latest = await runAttempt(null, initialAuthMode, initialModelChoice.model, await getFreshBuilt());
   }
 
-  // Reactive fallback: if the Google account run failed due to quota/rate limit,
-  // record the cooldown (so all other agents skip the exhausted plan) and retry
-  // once on the Gemini API key backend.
+  // Reactive fallback: when Google account quota is exhausted during a run and
+  // fallbackToGeminiApiKey is enabled, record cooldown and retry once on Gemini API key.
   const latestQuotaExhausted = detectAgyQuotaExhausted({
     stdout: latest.proc.stdout,
     stderr: latest.proc.stderr,
@@ -587,7 +691,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         stdout: latest.proc.stdout,
         stderr: latest.proc.stderr,
       });
-      const fallbackChoice = resolveModelForMode("gemini");
+      const fallbackChoice = await resolveModelForMode("gemini");
       await onLog(
         "stdout",
         `[paperclip] ${recorded.reason ?? "Google account quota exhausted"}; retrying run on Gemini API key fallback` +
@@ -598,10 +702,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
       didRetry = true;
       latest = await runAttempt(null, "gemini", fallbackChoice.model, await getFreshBuilt());
-    } else if (modelProvider === "" && !hasGeminiApiKey) {
+    } else if (!prefs.fallbackToGeminiApiKey) {
       await onLog(
         "stdout",
-        "[paperclip] Google account quota exhausted, and GEMINI_API_KEY is not set in host env or agent config for API fallback.\n",
+        "[paperclip] Google account quota exhausted and Gemini API key fallback is disabled. " +
+          'Opt in per-agent ("Fallback to Gemini API key on quota exhaustion") or globally via ' +
+          "AGY_FALLBACK_TO_GEMINI_API_KEY=true in ~/.paperclip/instances/default/.env or ~/.agy-paperclip/config.json.\n",
+      );
+    } else if (!hasGeminiApiKey) {
+      await onLog(
+        "stdout",
+        "[paperclip] Google account quota exhausted and fallback is enabled, but GEMINI_API_KEY is not set in agent config/Secrets or host env.\n",
       );
     }
   }

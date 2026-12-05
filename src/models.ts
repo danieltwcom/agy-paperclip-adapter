@@ -1,10 +1,14 @@
 /**
- * Model catalogue for the Antigravity CLI.
+ * Live dual-backend model catalogue for the Antigravity CLI (`agy`).
  *
- * `agy models` prints one tab-separated `id<TAB>label` per line after a
- * "Fetching available models..." banner. Discovery is preferred so newly
- * released models appear without an adapter release; the static list is the
- * offline fallback.
+ * Discovers currently available models from BOTH the Google account backend
+ * (`agy --settings '{"modelProvider":""}' models`) and the Gemini API key
+ * backend (`agy --settings '{"modelProvider":"gemini"}' models`, when
+ * `GEMINI_API_KEY` is available), enriched with live Gemini REST API metadata
+ * (`GET /v1beta/models`) for `batchGenerateContent` support and token limits.
+ *
+ * Cache automatically invalidates when `agy --version` changes, `GEMINI_API_KEY`
+ * availability changes, `refreshModels()` is invoked, or the 5-minute TTL expires.
  */
 
 import { execFile } from "node:child_process";
@@ -12,7 +16,12 @@ import { promisify } from "node:util";
 
 import type { AdapterModel } from "@paperclipai/adapter-utils";
 
-import { AGY_ACCOUNT_SETTINGS_JSON } from "./config-env.js";
+import {
+  DEFAULT_EFFORT_LEVELS,
+  getAgyCliCapabilities,
+  stripEffortSuffix,
+} from "./cli-capabilities.js";
+import { AGY_ACCOUNT_SETTINGS_JSON, AGY_GEMINI_SETTINGS_JSON } from "./config-env.js";
 
 export interface AdapterModelProfileDefinition {
   key: string;
@@ -22,28 +31,45 @@ export interface AdapterModelProfileDefinition {
   source?: string;
 }
 
+export interface GeminiApiModelMeta {
+  /** Base model id without `"models/"`, e.g. `"gemini-4-hydrogen"`. */
+  id: string;
+  displayName: string;
+  inputTokenLimit: number | null;
+  outputTokenLimit: number | null;
+  thinking: boolean | null;
+  supportedGenerationMethods: string[];
+  supportsBatch: boolean;
+}
+
+export interface AgyModelEntry extends AdapterModel {
+  availableOnAccount: boolean;
+  availableOnGeminiApi: boolean;
+  baseModelId: string;
+  supportsBatch: boolean | null;
+  inputTokenLimit?: number | null;
+  outputTokenLimit?: number | null;
+  thinking?: boolean | null;
+}
+
+export interface AgyModelCatalog {
+  models: AgyModelEntry[];
+  accountModelIds: Set<string>;
+  geminiApiModelIds: Set<string>;
+  apiMetadataByBaseId: Map<string, GeminiApiModelMeta>;
+  effortLevels: string[];
+  cliVersion: string | null;
+  fetchedAt: number;
+}
+
 const execFileAsync = promisify(execFile);
 
 /** Sentinel meaning "let agy pick" — the adapter omits --model entirely. */
 export const DEFAULT_AGY_MODEL = "auto";
 
-/** Offline fallback, observed from `agy models` on agy 1.1.28. */
+/** Minimal offline fallback used only when `agy` cannot be executed at all. */
 export const models: AdapterModel[] = [
   { id: DEFAULT_AGY_MODEL, label: "Antigravity default (agy chooses)" },
-  { id: "gemini-3.1-pro-high", label: "Gemini 3.1 Pro (High)" },
-  { id: "gemini-3.1-pro-low", label: "Gemini 3.1 Pro (Low)" },
-  { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)" },
-  { id: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)" },
-  { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" },
-  { id: "gemini-3.7-flash-high", label: "Gemini 3.7 Flash (High)" },
-  { id: "gemini-3.7-flash-medium", label: "Gemini 3.7 Flash (Medium)" },
-  { id: "gemini-3.7-flash-low", label: "Gemini 3.7 Flash (Low)" },
-  { id: "gemini-3.6-flash-high", label: "Gemini 3.6 Flash (High)" },
-  { id: "gemini-3.6-flash-medium", label: "Gemini 3.6 Flash (Medium)" },
-  { id: "gemini-3.6-flash-low", label: "Gemini 3.6 Flash (Low)" },
-  { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6 (Thinking)" },
-  { id: "claude-opus-4-6-thinking", label: "Claude Opus 4.6 (Thinking)" },
-  { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)" },
 ];
 
 export const modelProfiles: AdapterModelProfileDefinition[] = [
@@ -63,7 +89,6 @@ export function parseAgyModelsOutput(stdout: string): AdapterModel[] {
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (line.length === 0) continue;
-    // Skip the "Fetching available models..." style banner and any prose.
     if (!line.includes("\t")) continue;
     const [rawId, ...labelParts] = rawLine.split("\t");
     const id = (rawId ?? "").trim();
@@ -75,50 +100,347 @@ export function parseAgyModelsOutput(stdout: string): AdapterModel[] {
   return parsed;
 }
 
-const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
-let modelCache: { models: AdapterModel[]; fetchedAt: number } | null = null;
+/**
+ * Parse `GET /v1beta/models` JSON response into base-model capability metadata.
+ */
+export function parseGeminiApiModelsMetadata(payload: unknown): Map<string, GeminiApiModelMeta> {
+  const map = new Map<string, GeminiApiModelMeta>();
+  if (typeof payload !== "object" || payload === null) return map;
+  const rawModels = (payload as { models?: unknown }).models;
+  if (!Array.isArray(rawModels)) return map;
 
-async function discoverModels(command: string): Promise<AdapterModel[]> {
-  // Prefer the Google account catalog so account-only models (orchestrators,
-  // Claude) stay selectable even if global settings.json has modelProvider="gemini".
-  for (const args of [["--settings", AGY_ACCOUNT_SETTINGS_JSON, "models"], ["models"]]) {
-    try {
-      const { stdout } = await execFileAsync(command, args, {
-        timeout: 30_000,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-      const discovered = parseAgyModelsOutput(stdout);
-      if (discovered.length > 0) {
-        // Keep the "auto" sentinel first so the UI default stays reachable.
-        return [{ id: DEFAULT_AGY_MODEL, label: "Antigravity default (agy chooses)" }, ...discovered];
+  for (const item of rawModels) {
+    if (typeof item !== "object" || item === null) continue;
+    const rec = item as Record<string, unknown>;
+    const rawName = typeof rec.name === "string" ? rec.name.trim() : "";
+    if (!rawName) continue;
+    const id = rawName.replace(/^models\//i, "");
+    const methods = Array.isArray(rec.supportedGenerationMethods)
+      ? rec.supportedGenerationMethods.filter((m): m is string => typeof m === "string")
+      : [];
+    map.set(id.toLowerCase(), {
+      id,
+      displayName: typeof rec.displayName === "string" ? rec.displayName : id,
+      inputTokenLimit: typeof rec.inputTokenLimit === "number" ? rec.inputTokenLimit : null,
+      outputTokenLimit: typeof rec.outputTokenLimit === "number" ? rec.outputTokenLimit : null,
+      thinking: typeof rec.thinking === "boolean" ? rec.thinking : null,
+      supportedGenerationMethods: methods,
+      supportsBatch: methods.includes("batchGenerateContent"),
+    });
+  }
+  return map;
+}
+
+export async function fetchGeminiApiModelsMetadata(opts: {
+  apiKey: string;
+  baseUrl?: string;
+  timeoutMs?: number;
+}): Promise<Map<string, GeminiApiModelMeta>> {
+  const baseUrl = (opts.baseUrl?.trim() || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10_000);
+  try {
+    const res = await fetch(`${baseUrl}/v1beta/models?pageSize=200`, {
+      headers: { "x-goog-api-key": opts.apiKey },
+      signal: controller.signal,
+    });
+    if (!res.ok) return new Map();
+    const json = (await res.json()) as unknown;
+    return parseGeminiApiModelsMetadata(json);
+  } catch {
+    return new Map();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runAgyModels(
+  command: string,
+  settingsJson: string,
+  env: NodeJS.ProcessEnv,
+): Promise<AdapterModel[]> {
+  try {
+    const { stdout } = await execFileAsync(command, ["--settings", settingsJson, "models"], {
+      env,
+      timeout: 25_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return parseAgyModelsOutput(stdout);
+  } catch {
+    return [];
+  }
+}
+
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+let catalogCache: {
+  key: string;
+  catalog: AgyModelCatalog;
+} | null = null;
+let inflightCatalog: Promise<AgyModelCatalog> | null = null;
+
+/**
+ * Discover and merge live model catalogs from both Google account and Gemini API
+ * backends, enriched with live CLI capabilities and `/v1beta/models` metadata.
+ */
+export async function discoverAgyModelCatalog(opts?: {
+  command?: string;
+  geminiApiKey?: string | null;
+  upstreamBaseUrl?: string;
+  env?: NodeJS.ProcessEnv;
+  forceRefresh?: boolean;
+}): Promise<AgyModelCatalog> {
+  const command = opts?.command?.trim() || "agy";
+  const baseEnv = opts?.env ?? process.env;
+  const geminiApiKey =
+    (opts?.geminiApiKey !== undefined ? opts.geminiApiKey : baseEnv.GEMINI_API_KEY)?.trim() || null;
+  const upstreamBaseUrl =
+    opts?.upstreamBaseUrl?.trim() || baseEnv.GOOGLE_GEMINI_BASE_URL?.trim() || "";
+  const now = Date.now();
+
+  const caps = await getAgyCliCapabilities(command, {
+    forceRefresh: opts?.forceRefresh,
+    env: baseEnv,
+  });
+  const cacheKey = `${command}|${caps.version ?? ""}|${Boolean(geminiApiKey)}|${upstreamBaseUrl}`;
+
+  if (
+    !opts?.forceRefresh &&
+    catalogCache &&
+    catalogCache.key === cacheKey &&
+    now - catalogCache.catalog.fetchedAt < MODEL_CACHE_TTL_MS
+  ) {
+    return catalogCache.catalog;
+  }
+
+  const runDiscovery = async (): Promise<AgyModelCatalog> => {
+    const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
+    if (geminiApiKey) childEnv.GEMINI_API_KEY = geminiApiKey;
+
+    const [accountList, geminiList, apiMeta] = await Promise.all([
+      runAgyModels(command, AGY_ACCOUNT_SETTINGS_JSON, childEnv),
+      geminiApiKey ? runAgyModels(command, AGY_GEMINI_SETTINGS_JSON, childEnv) : Promise.resolve([]),
+      geminiApiKey
+        ? fetchGeminiApiModelsMetadata({ apiKey: geminiApiKey, baseUrl: upstreamBaseUrl || undefined })
+        : Promise.resolve(new Map<string, GeminiApiModelMeta>()),
+    ]);
+
+    const accountModelIds = new Set(accountList.map((m) => m.id));
+    const geminiApiModelIds = new Set(geminiList.map((m) => m.id));
+    const hasBothBackends = accountModelIds.size > 0 && geminiApiModelIds.size > 0;
+
+    const merged = new Map<string, AgyModelEntry>();
+    const addEntry = (item: AdapterModel, onAccount: boolean, onGemini: boolean) => {
+      const existing = merged.get(item.id);
+      if (existing) {
+        existing.availableOnAccount = existing.availableOnAccount || onAccount;
+        existing.availableOnGeminiApi = existing.availableOnGeminiApi || onGemini;
+        return;
       }
-    } catch {
-      // Fall through to the next discovery attempt.
+      const baseModelId = stripEffortSuffix(item.id, caps.effortLevels);
+      const meta = apiMeta.get(baseModelId.toLowerCase()) ?? apiMeta.get(item.id.toLowerCase());
+      merged.set(item.id, {
+        id: item.id,
+        label: item.label,
+        availableOnAccount: onAccount,
+        availableOnGeminiApi: onGemini,
+        baseModelId,
+        supportsBatch: meta ? meta.supportsBatch : null,
+        inputTokenLimit: meta?.inputTokenLimit ?? null,
+        outputTokenLimit: meta?.outputTokenLimit ?? null,
+        thinking: meta?.thinking ?? null,
+      });
+    };
+
+    for (const item of accountList) addEntry(item, true, false);
+    for (const item of geminiList) addEntry(item, false, true);
+
+    // Annotate backend-exclusive models when both catalogs are active so users
+    // see live availability in the Paperclip model selector.
+    const entries: AgyModelEntry[] = [
+      {
+        id: DEFAULT_AGY_MODEL,
+        label: "Antigravity default (agy chooses)",
+        availableOnAccount: true,
+        availableOnGeminiApi: true,
+        baseModelId: DEFAULT_AGY_MODEL,
+        supportsBatch: null,
+      },
+    ];
+    for (const entry of merged.values()) {
+      let label = entry.label;
+      if (hasBothBackends && entry.availableOnAccount && !entry.availableOnGeminiApi) {
+        label = `${entry.label} [Google account]`;
+      } else if (hasBothBackends && !entry.availableOnAccount && entry.availableOnGeminiApi) {
+        label = `${entry.label} [Gemini API]`;
+      }
+      entries.push({ ...entry, label });
+    }
+
+    const catalog: AgyModelCatalog = {
+      models: entries,
+      accountModelIds,
+      geminiApiModelIds,
+      apiMetadataByBaseId: apiMeta,
+      effortLevels: caps.effortLevels,
+      cliVersion: caps.version,
+      fetchedAt: Date.now(),
+    };
+
+    // Keep the exported `models` and `modelProfiles` arrays refreshed in-place
+    // so any Paperclip host code inspecting `adapter.models` sees the live list.
+    if (entries.length > 1) {
+      models.splice(
+        0,
+        models.length,
+        ...entries.map(({ id, label }) => ({ id, label })),
+      );
+      const cheap = pickCheapestModelFromCatalog(entries);
+      if (cheap) {
+        modelProfiles[0] = {
+          key: "cheap",
+          label: cheap.label.replace(/\s*\[(?:Google account|Gemini API)\]$/, ""),
+          description: "Cheapest live Antigravity model — use for mechanical or high-volume subtasks.",
+          adapterConfig: { model: cheap.id },
+          source: "adapter_default",
+        };
+      }
+    }
+
+    catalogCache = { key: cacheKey, catalog };
+    return catalog;
+  };
+
+  if (!opts?.forceRefresh && !opts?.geminiApiKey && !opts?.env && inflightCatalog) {
+    return inflightCatalog;
+  }
+
+  const promise = runDiscovery();
+  if (!opts?.geminiApiKey && !opts?.env) {
+    inflightCatalog = promise.finally(() => {
+      inflightCatalog = null;
+    });
+  }
+  return promise;
+}
+
+/** Pick the lowest-cost live model from a discovered catalog (prefers low-tier Hydrogen/Flash). */
+export function pickCheapestModelFromCatalog(entries: AgyModelEntry[]): AgyModelEntry | null {
+  const candidates = entries.filter((e) => e.id !== DEFAULT_AGY_MODEL);
+  if (candidates.length === 0) return null;
+  const preferredOrder = [
+    (e: AgyModelEntry) => /hydrogen.*-low$/i.test(e.id),
+    (e: AgyModelEntry) => /flash-lite.*-low$/i.test(e.id),
+    (e: AgyModelEntry) => /flash.*-low$/i.test(e.id),
+    (e: AgyModelEntry) => /-low$/i.test(e.id),
+  ];
+  for (const predicate of preferredOrder) {
+    const found = candidates.find(predicate);
+    if (found) return found;
+  }
+  return candidates[candidates.length - 1] ?? null;
+}
+
+/** Rank effort suffix from highest to lowest for selecting the best live fallback tier. */
+function effortTierRank(modelId: string, effortLevels: readonly string[]): number {
+  const lower = modelId.toLowerCase();
+  const ordered = effortLevels.length > 0 ? effortLevels : DEFAULT_EFFORT_LEVELS;
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    if (lower.endsWith(`-${ordered[i]!.toLowerCase()}`)) {
+      return i + 1;
     }
   }
-  return [];
+  return 0;
+}
+
+/** Extract major.minor Gemini generation score (e.g., gemini-4 -> 4.0, gemini-3.8 -> 3.8). */
+function geminiVersionScore(modelId: string): number {
+  const match = modelId.toLowerCase().match(/gemini-(\d+(?:\.\d+)?)/);
+  return match ? Number(match[1]) : 0;
+}
+
+/**
+ * Pick the highest-capability matching model from a live set of Gemini API
+ * model IDs (preferring matching family name, newest generation, highest effort).
+ */
+export function pickLiveGeminiApiEquivalent(
+  requestedModel: string,
+  liveGeminiApiModelIds: ReadonlySet<string>,
+  effortLevels: readonly string[] = DEFAULT_EFFORT_LEVELS,
+): string | null {
+  if (liveGeminiApiModelIds.size === 0) return null;
+  const ids = [...liveGeminiApiModelIds];
+  const lower = requestedModel.trim().toLowerCase();
+
+  // Extract family hint from orchestrator names:
+  //   gemini-pro-orchestrator-neon  -> "neon"
+  //   gemini-pro-orchestrator-argon -> "argon"
+  //   gemini-pro-orchestrator       -> "carbon"
+  let familyHint: string | null = null;
+  const orchMatch = lower.match(/^gemini-pro-orchestrator-([a-z0-9]+)$/);
+  if (orchMatch) {
+    familyHint = orchMatch[1]!;
+  } else if (lower === "gemini-pro-orchestrator") {
+    familyHint = "carbon";
+  }
+
+  const sortBest = (list: string[]): string[] =>
+    [...list].sort((a, b) => {
+      const verDiff = geminiVersionScore(b) - geminiVersionScore(a);
+      if (verDiff !== 0) return verDiff;
+      // Prefer neon > argon > carbon > hydrogen > pro > flash when picking flagship
+      const familyRank = (id: string) => {
+        const s = id.toLowerCase();
+        if (s.includes("-neon")) return 5;
+        if (s.includes("-argon")) return 4;
+        if (s.includes("-carbon")) return 3;
+        if (s.includes("-pro")) return 2;
+        if (s.includes("-hydrogen")) return 1;
+        return 0;
+      };
+      const famDiff = familyRank(b) - familyRank(a);
+      if (famDiff !== 0) return famDiff;
+      return effortTierRank(b, effortLevels) - effortTierRank(a, effortLevels);
+    });
+
+  if (familyHint) {
+    const familyMatches = ids.filter((id) =>
+      id.toLowerCase().includes(`-${familyHint}-`) || id.toLowerCase().endsWith(`-${familyHint}`),
+    );
+    if (familyMatches.length > 0) {
+      return sortBest(familyMatches)[0]!;
+    }
+  }
+
+  return sortBest(ids)[0] ?? null;
 }
 
 export async function listAgyModels(command = "agy"): Promise<AdapterModel[]> {
-  const now = Date.now();
-  if (modelCache && now - modelCache.fetchedAt < MODEL_CACHE_TTL_MS) {
-    return modelCache.models;
-  }
   try {
-    const discovered = await discoverModels(command);
-    if (discovered.length > 0) {
-      modelCache = { models: discovered, fetchedAt: now };
-      return discovered;
+    const catalog = await discoverAgyModelCatalog({ command });
+    if (catalog.models.length > 1) {
+      return catalog.models.map(({ id, label }) => ({ id, label }));
     }
   } catch {
-    // agy missing or not authenticated — fall through to the static catalogue.
+    // Fall through to minimal static fallback.
   }
   return models;
 }
 
 export async function refreshAgyModels(command = "agy"): Promise<AdapterModel[]> {
-  modelCache = null;
-  return listAgyModels(command);
+  catalogCache = null;
+  try {
+    const catalog = await discoverAgyModelCatalog({ command, forceRefresh: true });
+    if (catalog.models.length > 1) {
+      return catalog.models.map(({ id, label }) => ({ id, label }));
+    }
+  } catch {
+    // Fall through to minimal static fallback.
+  }
+  return models;
+}
+
+export function clearModelCatalogCache(): void {
+  catalogCache = null;
 }
 
 /**

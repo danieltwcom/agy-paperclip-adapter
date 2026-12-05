@@ -1,8 +1,9 @@
 /**
  * "Test Connection" probe for the agy adapter.
  *
- * Checks, in order: agy is on PATH, it reports a version, and authentication /
- * quota / Gemini API key fallback are ready for the configured provider mode.
+ * Verifies CLI availability, live CLI parameter sync, primary auth method
+ * (Google account or Gemini API key), optional quota fallback readiness,
+ * independent Low-Cost Mode settings, and live model/Batch API compatibility.
  */
 
 import { execFile } from "node:child_process";
@@ -14,20 +15,25 @@ import type {
   AdapterEnvironmentTestResult,
   AdapterEnvironmentTestStatus,
 } from "@paperclipai/adapter-utils";
-import { asString } from "@paperclipai/adapter-utils/server-utils";
+import { asNumber, asString } from "@paperclipai/adapter-utils/server-utils";
 
+import { getAgyCliCapabilities, stripEffortSuffix } from "./cli-capabilities.js";
 import {
   AGY_ACCOUNT_SETTINGS_JSON,
   AGY_GEMINI_SETTINGS_JSON,
   applyConfiguredEnv,
-  isApiFallbackDisabled,
   parseExtraArgs,
-  resolveAgyModelProvider,
   resolveApiFallbackModel,
+  resolveEffectiveAgentPreferences,
   resolveGeminiApiKey,
 } from "./config-env.js";
 import { ADAPTER_TYPE, AGY_INSTALL_HINT } from "./constants.js";
-import { parseAgyModelsOutput } from "./models.js";
+import { formatAuthModeLabel, formatLowCostModeLabel } from "./global-config.js";
+import {
+  discoverAgyModelCatalog,
+  parseAgyModelsOutput,
+  pickLiveGeminiApiEquivalent,
+} from "./models.js";
 import {
   classifyQuotaBucket,
   formatQuotaBucketName,
@@ -36,7 +42,6 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-/** Pull an explicit --settings flag out of extraArgs so `agy models` honors it. */
 function extractSettingsArgs(extraArgs: string[]): string[] {
   for (let i = 0; i < extraArgs.length; i += 1) {
     const token = extraArgs[i]!;
@@ -66,18 +71,21 @@ export async function testEnvironment(
 ): Promise<AdapterEnvironmentTestResult> {
   const checks: AdapterEnvironmentCheck[] = [];
   const command = asString(ctx.config.command, "agy");
-  const modelProvider = resolveAgyModelProvider(ctx.config);
   const configuredModel = asString(ctx.config.model, "").trim();
   const configuredFallbackModel = asString(ctx.config.fallbackModel, "").trim();
+  const timeoutSec = asNumber(ctx.config.timeoutSec, 3600);
   const extraArgs = parseExtraArgs(ctx.config.extraArgs);
   const configuredEnv: Record<string, string> = {};
   applyConfiguredEnv(configuredEnv, ctx.config);
   const probeEnv: NodeJS.ProcessEnv = { ...process.env, ...configuredEnv };
 
+  const prefs = resolveEffectiveAgentPreferences(ctx.config, {
+    env: configuredEnv,
+    hostEnv: process.env,
+  });
   const explicitSettings = extractSettingsArgs(extraArgs);
-  const hasGeminiKey = resolveGeminiApiKey(configuredEnv, process.env) !== null;
-  const fallbackDisabled = isApiFallbackDisabled(configuredEnv, process.env);
-  const envFallbackModel = asString(probeEnv.AGY_FALLBACK_MODEL, "").trim();
+  const geminiApiKey = resolveGeminiApiKey(configuredEnv, process.env);
+  const hasGeminiKey = geminiApiKey !== null;
 
   if (ctx.executionTarget && ctx.executionTarget.kind !== "local") {
     checks.push({
@@ -93,10 +101,12 @@ export async function testEnvironment(
     const { stdout } = await execFileAsync(command, ["--version"], { timeout: 20_000 });
     const version = stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
     versionOk = version.length > 0;
+    const caps = await getAgyCliCapabilities(command, { env: probeEnv });
     checks.push({
       code: "agy_command_found",
       level: "info",
       message: `Found ${command}${version ? ` (version ${version})` : ""}.`,
+      detail: `Synced CLI options — effort: ${caps.effortLevels.join("|")}; mode: ${caps.modes.join(", ")}`,
     });
   } catch (err) {
     checks.push({
@@ -109,7 +119,22 @@ export async function testEnvironment(
   }
 
   if (versionOk) {
-    if (modelProvider === "gemini") {
+    checks.push({
+      code: "agy_effective_settings",
+      level: "info",
+      message:
+        `Auth: ${formatAuthModeLabel(prefs.authMethod)} | ` +
+        `API fallback: ${prefs.fallbackToGeminiApiKey ? "Enabled" : "Disabled"} | ` +
+        `Low-cost mode: ${formatLowCostModeLabel(prefs.lowCostMode)}.`,
+    });
+
+    const catalog = await discoverAgyModelCatalog({
+      command,
+      geminiApiKey,
+      env: probeEnv,
+    }).catch(() => null);
+
+    if (prefs.authMethod === "gemini") {
       if (hasGeminiKey) {
         checks.push({
           code: "agy_gemini_api_key_present",
@@ -120,8 +145,8 @@ export async function testEnvironment(
         checks.push({
           code: "agy_gemini_api_key_missing",
           level: "error",
-          message: 'Model provider is set to "gemini", but GEMINI_API_KEY is not set.',
-          hint: "Set GEMINI_API_KEY in host environment, Paperclip Secrets, or Environment variables, then re-test.",
+          message: 'Authentication method is set to "Gemini API key", but GEMINI_API_KEY is not set.',
+          hint: "Bind GEMINI_API_KEY in Paperclip Secrets / Environment variables or set it in your host environment.",
         });
       }
 
@@ -138,7 +163,7 @@ export async function testEnvironment(
           checks.push({
             code: "agy_models_listed",
             level: "info",
-            message: `Authenticated (Gemini API key) — agy reports ${discovered.length} available models.`,
+            message: `Gemini API authenticated — agy reports ${discovered.length} live models.`,
             detail: discovered
               .slice(0, 5)
               .map((model) => model.id)
@@ -148,7 +173,7 @@ export async function testEnvironment(
           checks.push({
             code: "agy_models_empty",
             level: "warn",
-            message: "agy ran but returned no models.",
+            message: "agy ran but returned no Gemini API models.",
             hint: "Verify your GEMINI_API_KEY in Google AI Studio.",
           });
         }
@@ -158,11 +183,11 @@ export async function testEnvironment(
           level: "error",
           message: "agy could not list models using GEMINI_API_KEY.",
           detail: describeError(err),
-          hint: "Verify GEMINI_API_KEY is set and valid in Google AI Studio.",
+          hint: "Verify GEMINI_API_KEY is valid in Google AI Studio.",
         });
       }
     } else {
-      // Auto mode ("") or Google-account-only ("account")
+      // Primary auth: Google account
       const accountSettingsArgs =
         explicitSettings.length > 0 ? explicitSettings : ["--settings", AGY_ACCOUNT_SETTINGS_JSON];
       let accountAuthOk = false;
@@ -178,7 +203,7 @@ export async function testEnvironment(
           checks.push({
             code: "agy_models_listed",
             level: "info",
-            message: `Google account authenticated — agy reports ${discovered.length} available models.`,
+            message: `Google account authenticated — agy reports ${discovered.length} live models.`,
             detail: discovered
               .slice(0, 5)
               .map((model) => model.id)
@@ -195,33 +220,34 @@ export async function testEnvironment(
       } catch (err) {
         checks.push({
           code: "agy_models_failed",
-          level: modelProvider === "" && hasGeminiKey && !fallbackDisabled ? "warn" : "error",
+          level: prefs.fallbackToGeminiApiKey && hasGeminiKey ? "warn" : "error",
           message: "agy could not list Google account models.",
           detail: describeError(err),
           hint: "Run `agy` interactively on this machine and complete the Antigravity login, then re-test.",
         });
       }
 
-      // Check live Google account quota
       if (accountAuthOk && explicitSettings.length === 0) {
         const snapshot = await probeAccountUsage({ command, env: probeEnv });
         const bucket = classifyQuotaBucket(configuredModel);
         const bucketState = snapshot?.buckets[bucket];
         if (bucketState) {
           if (bucketState.exhausted) {
-            const canFallback = modelProvider === "" && hasGeminiKey && !fallbackDisabled;
+            const canFallback = prefs.fallbackToGeminiApiKey && hasGeminiKey;
             checks.push({
               code: "agy_account_quota_exhausted",
               level: canFallback ? "info" : "warn",
               message:
                 `${bucketState.reason ?? `${formatQuotaBucketName(bucket)} quota is 0%`}` +
                 (canFallback
-                  ? " — automatic Gemini API key fallback is active until reset."
+                  ? " — Gemini API key fallback is enabled and active until reset."
                   : "."),
               ...(canFallback
                 ? {}
                 : {
-                    hint: "Set GEMINI_API_KEY in host env (or switch to Auto mode) to fall back to Google AI Studio automatically.",
+                    hint:
+                      'Enable "Fallback to Gemini API key on quota exhaustion" per-agent in UI, or globally via ' +
+                      "AGY_FALLBACK_TO_GEMINI_API_KEY=true in ~/.paperclip/instances/default/.env or ~/.agy-paperclip/config.json.",
                   }),
             });
           } else {
@@ -237,20 +263,13 @@ export async function testEnvironment(
         }
       }
 
-      // In Auto mode, also verify Gemini API key fallback readiness
-      if (modelProvider === "" && explicitSettings.length === 0) {
-        if (fallbackDisabled) {
+      if (prefs.fallbackToGeminiApiKey && explicitSettings.length === 0) {
+        if (!hasGeminiKey) {
           checks.push({
-            code: "agy_api_fallback_disabled",
-            level: "info",
-            message: "Automatic Gemini API key fallback is disabled via AGY_DISABLE_API_FALLBACK.",
-          });
-        } else if (!hasGeminiKey) {
-          checks.push({
-            code: "agy_api_fallback_unconfigured",
-            level: "info",
-            message: "Gemini API key fallback is inactive (GEMINI_API_KEY not set in host env or agent config).",
-            hint: "Set GEMINI_API_KEY in your host environment to enable automatic fallback for all agents.",
+            code: "agy_api_fallback_key_missing",
+            level: "warn",
+            message: "Gemini API key fallback is enabled, but GEMINI_API_KEY is not set.",
+            hint: "Bind GEMINI_API_KEY in Paperclip Secrets / Environment variables or host env.",
           });
         } else {
           try {
@@ -269,7 +288,7 @@ export async function testEnvironment(
               level: apiModels.length > 0 ? "info" : "warn",
               message:
                 apiModels.length > 0
-                  ? `Gemini API fallback ready — GEMINI_API_KEY authenticated (${apiModels.length} models available).`
+                  ? `Gemini API fallback ready — GEMINI_API_KEY authenticated (${apiModels.length} live models).`
                   : "GEMINI_API_KEY is set, but Gemini API returned no models.",
             });
           } catch (err) {
@@ -285,19 +304,58 @@ export async function testEnvironment(
       }
     }
 
-    if (configuredModel.length > 0 && configuredModel !== "auto") {
-      const fallbackChoice = resolveApiFallbackModel(configuredModel, {
-        configuredFallbackModel,
-        envFallbackModel,
-      });
+    // Model & Batch API capability diagnostics
+    const effectiveGeminiModel =
+      configuredModel.length > 0 && configuredModel !== "auto"
+        ? resolveApiFallbackModel(configuredModel, {
+            configuredFallbackModel,
+            envFallbackModel: prefs.fallbackModel,
+            liveGeminiApiModelIds: catalog?.geminiApiModelIds,
+            pickLiveEquivalent: catalog
+              ? (req) =>
+                  pickLiveGeminiApiEquivalent(req, catalog.geminiApiModelIds, catalog.effortLevels)
+              : undefined,
+          })
+        : null;
+
+    if (effectiveGeminiModel) {
+      const showGeminiTarget =
+        effectiveGeminiModel.remapped &&
+        (prefs.authMethod === "gemini" || prefs.fallbackToGeminiApiKey);
       checks.push({
         code: "agy_model_configured",
         level: "info",
-        message:
-          fallbackChoice.remapped && modelProvider !== "account"
-            ? `Agent is pinned to model "${configuredModel}" (Gemini API fallback: "${fallbackChoice.model}").`
-            : `Agent is pinned to model "${configuredModel}".`,
+        message: showGeminiTarget
+          ? `Agent is pinned to model "${configuredModel}" (Gemini API live mapping: "${effectiveGeminiModel.model}").`
+          : `Agent is pinned to model "${configuredModel}".`,
       });
+    }
+
+    if (prefs.lowCostMode === "batch" || prefs.lowCostMode === "auto") {
+      if (effectiveGeminiModel && catalog && catalog.apiMetadataByBaseId.size > 0) {
+        const baseId = stripEffortSuffix(
+          effectiveGeminiModel.model,
+          catalog.effortLevels,
+        ).toLowerCase();
+        const meta = catalog.apiMetadataByBaseId.get(baseId);
+        if (meta) {
+          checks.push({
+            code: meta.supportsBatch ? "agy_batch_supported" : "agy_batch_unsupported",
+            level: meta.supportsBatch ? "info" : "warn",
+            message: meta.supportsBatch
+              ? `Live Gemini API metadata confirms "${meta.id}" supports batchGenerateContent (50% off).`
+              : `Live Gemini API metadata indicates "${meta.id}" does not support batchGenerateContent.`,
+          });
+        }
+      }
+      if (prefs.lowCostMode === "batch" && timeoutSec > 0 && timeoutSec < 3600) {
+        checks.push({
+          code: "agy_batch_timeout_short",
+          level: "warn",
+          message: `Run timeout (${timeoutSec}s) may be short for multi-turn Gemini Batch API jobs.`,
+          hint: "Consider setting Run timeout >= 3600s for Batch mode, or use Flex / Auto mode for faster 50%-off streaming.",
+        });
+      }
     }
   }
 

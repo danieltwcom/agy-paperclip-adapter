@@ -20,6 +20,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import type { ProviderQuotaResult, QuotaWindow } from "@paperclipai/adapter-utils";
+
 import { AGY_ACCOUNT_SETTINGS_JSON } from "./config-env.js";
 
 const execFileAsync = promisify(execFile);
@@ -425,4 +427,49 @@ export async function recordRuntimeQuotaExhaustion(opts: {
 export function clearMemoryQuotaCache(): void {
   memorySnapshot = null;
   inflightUsageProbe = null;
+}
+
+/**
+ * Paperclip `ServerAdapterModule.getQuotaWindows()` integration — exposes live
+ * Antigravity Google account quota windows directly to Paperclip's dashboard.
+ */
+export async function getAgyQuotaWindows(opts?: {
+  command?: string;
+  env?: NodeJS.ProcessEnv;
+}): Promise<ProviderQuotaResult> {
+  const command = opts?.command?.trim() || "agy";
+  try {
+    const { stdout } = await execFileAsync(
+      command,
+      ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"],
+      {
+        env: opts?.env ?? process.env,
+        timeout: USAGE_PROBE_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      },
+    );
+    const parsed = parseAgyUsageOutput(stdout);
+    const windows: QuotaWindow[] = parsed
+      .filter((w) => !w.disabled && w.remainingPct !== null)
+      .map((w) => ({
+        label: `${formatQuotaBucketName(w.bucket)} — ${w.label}`,
+        usedPercent: Math.max(0, Math.min(100, 100 - (w.remainingPct as number))),
+        resetsAt: w.resetAt,
+        valueLabel: `${w.remainingPct}% remaining`,
+      }));
+    return {
+      provider: "google",
+      source: "agy_usage",
+      ok: true,
+      windows,
+    };
+  } catch (err) {
+    return {
+      provider: "google",
+      source: "agy_usage",
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      windows: [],
+    };
+  }
 }

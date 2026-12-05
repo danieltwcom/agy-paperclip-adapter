@@ -322,7 +322,72 @@ async function createFakeAgyCommand(tmpDir, behaviorScript) {
   return shPath;
 }
 
-test("execute() proactively falls back to Gemini API key with remapped CEO model when usage is 0%", async () => {
+test("execute() keeps Gemini API key fallback disabled by default until opted in", async () => {
+  const { execute } = await import("../dist/execute.js");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-exec-default-disabled-"));
+  const statePath = path.join(tmpDir, "quota-state.json");
+  const workspaceDir = path.join(tmpDir, "ws");
+  const prevStateEnv = process.env.AGY_QUOTA_STATE_PATH;
+  const prevKeyEnv = process.env.GEMINI_API_KEY;
+  const prevFallbackEnv = process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+  const prevGlobalCfgEnv = process.env.AGY_GLOBAL_CONFIG_PATH;
+
+  try {
+    process.env.AGY_QUOTA_STATE_PATH = statePath;
+    process.env.GEMINI_API_KEY = "AIzaAvailableKey";
+    delete process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+    process.env.AGY_GLOBAL_CONFIG_PATH = path.join(tmpDir, "missing-config.json");
+    clearMemoryQuotaCache();
+
+    const exhaustedSnapshot = summarizeQuotaWindows(
+      parseAgyUsageOutput("Gemini Models\tWeekly Limit Remaining\t0%\t2099-12-08T13:03:06Z\n"),
+      Date.now(),
+    );
+    await fs.writeFile(statePath, JSON.stringify(exhaustedSnapshot, null, 2), "utf8");
+
+    const fakeAgy = await createFakeAgyCommand(
+      tmpDir,
+      `
+process.stderr.write("Error: RESOURCE_EXHAUSTED 429\\n");
+process.exit(1);
+`,
+    );
+
+    const logs = [];
+    const metas = [];
+    const result = await execute({
+      runId: "run-disabled-1",
+      agent: { id: "agent-1", companyId: "co-1", name: "Agent" },
+      runtime: { sessionId: null, sessionParams: null },
+      config: { command: fakeAgy, model: "gemini-4-carbon-high", cwd: workspaceDir },
+      context: {},
+      onMeta: async (meta) => metas.push(meta),
+      onLog: async (_stream, chunk) => logs.push(chunk),
+    });
+
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.billingType, "subscription");
+    assert.equal(metas.length, 1);
+    assert.equal(
+      metas[0].commandArgs[metas[0].commandArgs.indexOf("--settings") + 1],
+      AGY_ACCOUNT_SETTINGS_JSON,
+    );
+    assert.ok(logs.join("").includes("AGY_FALLBACK_TO_GEMINI_API_KEY=true"));
+  } finally {
+    if (prevStateEnv === undefined) delete process.env.AGY_QUOTA_STATE_PATH;
+    else process.env.AGY_QUOTA_STATE_PATH = prevStateEnv;
+    if (prevKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKeyEnv;
+    if (prevFallbackEnv === undefined) delete process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+    else process.env.AGY_FALLBACK_TO_GEMINI_API_KEY = prevFallbackEnv;
+    if (prevGlobalCfgEnv === undefined) delete process.env.AGY_GLOBAL_CONFIG_PATH;
+    else process.env.AGY_GLOBAL_CONFIG_PATH = prevGlobalCfgEnv;
+    clearMemoryQuotaCache();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("execute() proactively falls back to Gemini API key with remapped CEO model and independent lowCostMode when globally opted in", async () => {
   const { execute } = await import("../dist/execute.js");
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-exec-proactive-"));
   const statePath = path.join(tmpDir, "quota-state.json");
@@ -330,10 +395,16 @@ test("execute() proactively falls back to Gemini API key with remapped CEO model
   const logFile = path.join(tmpDir, "invocations.jsonl");
   const prevStateEnv = process.env.AGY_QUOTA_STATE_PATH;
   const prevKeyEnv = process.env.GEMINI_API_KEY;
+  const prevFallbackEnv = process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+  const prevLowCostEnv = process.env.AGY_LOW_COST_MODE;
+  const prevGlobalCfgEnv = process.env.AGY_GLOBAL_CONFIG_PATH;
 
   try {
     process.env.AGY_QUOTA_STATE_PATH = statePath;
     process.env.GEMINI_API_KEY = "AIzaHostFallbackKey";
+    process.env.AGY_FALLBACK_TO_GEMINI_API_KEY = "true";
+    process.env.AGY_LOW_COST_MODE = "flex";
+    process.env.AGY_GLOBAL_CONFIG_PATH = path.join(tmpDir, "missing-config.json");
     clearMemoryQuotaCache();
 
     // Seed shared quota cache as observed from `agy --settings '{"modelProvider":""}' usage`
@@ -348,7 +419,14 @@ test("execute() proactively falls back to Gemini API key with remapped CEO model
       `
 import fs from "node:fs";
 const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, key: process.env.GEMINI_API_KEY || "" }) + "\\n");
+fs.appendFileSync(
+  ${JSON.stringify(logFile)},
+  JSON.stringify({
+    args,
+    key: process.env.GEMINI_API_KEY || "",
+    baseUrl: process.env.GOOGLE_GEMINI_BASE_URL || "",
+  }) + "\\n"
+);
 process.stdout.write(
   JSON.stringify({ event: "init", conversation_id: "conv-api-1", init: { tools: [] } }) + "\\n" +
   JSON.stringify({ event: "result", result: { conversation_id: "conv-api-1", status: "SUCCESS", response: "OK_API", usage: { input_tokens: 10, output_tokens: 5 } } }) + "\\n"
@@ -382,6 +460,7 @@ process.exit(0);
 
     assert.equal(result.exitCode, 0);
     assert.equal(result.billingType, "api");
+    assert.equal(result.pricingContext?.serviceTier, "flex");
     assert.equal(result.model, "gemini-4-neon-xhigh");
     assert.equal(result.sessionParams?.authMode, "gemini");
     assert.equal(result.sessionId, "conv-api-1");
@@ -399,28 +478,39 @@ process.exit(0);
       .map((line) => JSON.parse(line));
     assert.equal(invocations.length, 1);
     assert.equal(invocations[0].key, "AIzaHostFallbackKey");
+    assert.match(invocations[0].baseUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.ok(logs.join("").includes("gemini-pro-orchestrator-neon -> gemini-4-neon-xhigh"));
   } finally {
     if (prevStateEnv === undefined) delete process.env.AGY_QUOTA_STATE_PATH;
     else process.env.AGY_QUOTA_STATE_PATH = prevStateEnv;
     if (prevKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevKeyEnv;
+    if (prevFallbackEnv === undefined) delete process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+    else process.env.AGY_FALLBACK_TO_GEMINI_API_KEY = prevFallbackEnv;
+    if (prevLowCostEnv === undefined) delete process.env.AGY_LOW_COST_MODE;
+    else process.env.AGY_LOW_COST_MODE = prevLowCostEnv;
+    if (prevGlobalCfgEnv === undefined) delete process.env.AGY_GLOBAL_CONFIG_PATH;
+    else process.env.AGY_GLOBAL_CONFIG_PATH = prevGlobalCfgEnv;
     clearMemoryQuotaCache();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("execute() reactively falls back to Gemini API key when an account run hits 429 quota exhaustion", async () => {
+test("execute() reactively falls back to Gemini API key when per-agent fallback is enabled and an account run hits 429", async () => {
   const { execute } = await import("../dist/execute.js");
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-exec-reactive-"));
   const statePath = path.join(tmpDir, "quota-state.json");
   const workspaceDir = path.join(tmpDir, "ws");
   const prevStateEnv = process.env.AGY_QUOTA_STATE_PATH;
   const prevKeyEnv = process.env.GEMINI_API_KEY;
+  const prevFallbackEnv = process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+  const prevGlobalCfgEnv = process.env.AGY_GLOBAL_CONFIG_PATH;
 
   try {
     process.env.AGY_QUOTA_STATE_PATH = statePath;
     process.env.GEMINI_API_KEY = "AIzaReactiveKey";
+    delete process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+    process.env.AGY_GLOBAL_CONFIG_PATH = path.join(tmpDir, "missing-config.json");
     clearMemoryQuotaCache();
 
     // Seed healthy Google account quota so initial attempt uses Google account
@@ -457,6 +547,7 @@ process.exit(0);
       config: {
         command: fakeAgy,
         model: "gemini-4-carbon-high",
+        fallbackToGeminiApiKey: "enabled",
         cwd: workspaceDir,
       },
       context: {},
@@ -468,6 +559,7 @@ process.exit(0);
 
     assert.equal(result.exitCode, 0);
     assert.equal(result.billingType, "api");
+    assert.equal(result.pricingContext?.serviceTier, "standard");
     assert.equal(result.model, "gemini-4-carbon-high");
     assert.equal(result.sessionParams?.authMode, "gemini");
     assert.equal(result.summary, "OK_REACTIVE");
@@ -491,6 +583,10 @@ process.exit(0);
     else process.env.AGY_QUOTA_STATE_PATH = prevStateEnv;
     if (prevKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevKeyEnv;
+    if (prevFallbackEnv === undefined) delete process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+    else process.env.AGY_FALLBACK_TO_GEMINI_API_KEY = prevFallbackEnv;
+    if (prevGlobalCfgEnv === undefined) delete process.env.AGY_GLOBAL_CONFIG_PATH;
+    else process.env.AGY_GLOBAL_CONFIG_PATH = prevGlobalCfgEnv;
     clearMemoryQuotaCache();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
