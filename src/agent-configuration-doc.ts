@@ -15,7 +15,9 @@ Don't use when:
 
 Core fields:
 - command (string, optional): defaults to "agy"
+- modelProvider (string, optional): "" (default Auto: Google account plan with automatic fallback to Gemini API key when quota is exhausted), "account" (Google account only), or "gemini" (Gemini API key only)
 - model (string, optional): agy model id. Defaults to "auto", which lets agy choose.
+- fallbackModel (string, optional): model id used only during Gemini API key fallback. Leave blank to keep shared Gemini models unchanged and auto-map account-only models (e.g. gemini-pro-orchestrator-neon -> gemini-4-neon-xhigh).
 - effort (string, optional): reasoning effort — low, medium, or high. Unset uses the model default.
 - agyAgent (string, optional): named agy agent passed as --agent
 - cwd (string, optional): fallback absolute working directory when no Paperclip workspace is attached
@@ -51,11 +53,19 @@ Notes:
   current cwd. A conversation that no longer exists triggers exactly one retry from scratch.
 - Token usage comes from agy's result event, which totals the whole invocation, so the adapter
   reports \`usageBasis: "per_run"\`.
-- Billing is reported as a Google subscription (\`billingType: "subscription"\`). The \`provider\`
-  field reflects the upstream model vendor, since Antigravity also fronts Anthropic and OpenAI
-  models.
-- Authentication uses the local agy login. Run \`agy\` interactively once and complete the
-  Antigravity sign-in; "Test Connection" verifies this by listing models.
+- Billing is reported as a Google subscription (\`billingType: "subscription"\`) on the local
+  Google account plan and as \`billingType: "api"\` when running on the Gemini API key backend.
+  The \`provider\` field reflects the upstream model vendor, since Antigravity also fronts
+  Anthropic and OpenAI models.
+- Authentication defaults to **Auto** (Google account login with automatic Gemini API key
+  fallback). When \`GEMINI_API_KEY\` is set in the host environment (shared across all agents) or
+  in an agent's Paperclip Secrets / \`env\`, the adapter checks \`agy usage\` (cached in
+  \`~/.agy-paperclip/quota-state.json\`) and also catches runtime quota errors, routing to the
+  Gemini API key until the account quota resets and automatically returning to the Google plan
+  afterward. Account-only models such as \`gemini-pro-orchestrator-neon\` are automatically mapped
+  to \`gemini-4-neon-xhigh\` during API fallback (override via \`fallbackModel\` or
+  \`AGY_FALLBACK_MODEL\`). Set \`AGY_DISABLE_API_FALLBACK=1\` or \`modelProvider: "account"\` to
+  disable fallback.
 - **Skills.** Paperclip skills are synced as real agy skills, not prompt text — agy reads
   \`<name>/SKILL.md\` in the same format Paperclip already ships. By default each agent gets a
   private skill root at \`~/.agy-paperclip/agents/<agentId>/.agents/skills\`, passed to the run as

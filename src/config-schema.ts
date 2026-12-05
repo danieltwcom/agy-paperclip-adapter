@@ -27,12 +27,36 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         group: "Runtime",
       },
       {
+        key: "modelProvider",
+        label: "Model provider / Auth",
+        type: "select",
+        options: [
+          { label: "Auto: Google account, fallback to Gemini API key", value: "" },
+          { label: "Google account only (no API fallback)", value: "account" },
+          { label: "Gemini API key only (Google AI Studio)", value: "gemini" },
+        ],
+        default: "",
+        hint:
+          "Default (Auto) uses your Google account plan and automatically falls back to GEMINI_API_KEY " +
+          "(from host env or Paperclip Secrets) whenever Google account quota is exhausted, switching back once quota resets.",
+        group: "Runtime",
+      },
+      {
         key: "model",
         label: "Model",
         type: "combobox",
         options: modelOptions,
         default: DEFAULT_AGY_MODEL,
         hint: "Leave on the default to let agy choose. Antigravity fronts Gemini, Claude and GPT-OSS models.",
+        group: "Runtime",
+      },
+      {
+        key: "fallbackModel",
+        label: "API fallback model (optional)",
+        type: "text",
+        hint:
+          "Optional model id used only when falling back to Gemini API key. Leave blank to keep Gemini models as-is " +
+          "and auto-map account-only models (e.g. gemini-pro-orchestrator-neon -> gemini-4-neon-xhigh).",
         group: "Runtime",
       },
       {
@@ -138,7 +162,7 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         key: "env",
         label: "Environment variables",
         type: "textarea",
-        hint: "KEY=VALUE per line, passed to the agy child process.",
+        hint: "KEY=VALUE per line, passed to the agy child process (e.g. GEMINI_API_KEY=... when using Gemini API key auth).",
         group: "Advanced",
       },
       {

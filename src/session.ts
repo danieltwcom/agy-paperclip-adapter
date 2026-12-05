@@ -43,7 +43,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const conversationId = readConversationId(record);
     if (conversationId.length === 0) return null;
     const params: Record<string, unknown> = { conversationId };
-    for (const key of ["cwd", "workspaceId", "repoUrl", "repoRef"]) {
+    for (const key of ["cwd", "workspaceId", "repoUrl", "repoRef", "authMode"]) {
       const value = asTrimmedString(record[key]);
       if (value.length > 0) params[key] = value;
     }
@@ -55,7 +55,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const conversationId = readConversationId(params);
     if (conversationId.length === 0) return null;
     const serialized: Record<string, unknown> = { conversationId };
-    for (const key of ["cwd", "workspaceId", "repoUrl", "repoRef"]) {
+    for (const key of ["cwd", "workspaceId", "repoUrl", "repoRef", "authMode"]) {
       const value = asTrimmedString(params[key]);
       if (value.length > 0) serialized[key] = value;
     }

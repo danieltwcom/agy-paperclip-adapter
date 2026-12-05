@@ -1,10 +1,11 @@
 /**
  * Run one Paperclip heartbeat through the Antigravity CLI.
  *
- * Flow: resolve workspace cwd → build the Paperclip env → decide whether the
- * stored conversation can be resumed → assemble the prompt → spawn agy with
- * `--output-format stream-json` → parse the NDJSON → map to an
- * AdapterExecutionResult.
+ * Flow: resolve workspace cwd → build the Paperclip env → decide auth mode
+ * (Google account with proactive + reactive Gemini API key fallback in Auto
+ * mode) → decide whether the stored conversation can be resumed → assemble the
+ * prompt → spawn agy with `--output-format stream-json` → parse the NDJSON →
+ * map to an AdapterExecutionResult.
  */
 
 import {
@@ -20,17 +21,13 @@ import {
   asBoolean,
   asNumber,
   asString,
-  asStringArray,
   buildInvocationEnvForLogs,
   buildPaperclipEnv,
   ensureAbsoluteDirectory,
-  isForbiddenConfigEnvKey,
-  isPaperclipRuntimeEnvKey,
   parseObject,
   readPaperclipIssueWorkModeFromContext,
   stringifyPaperclipWakePayload,
 } from "@paperclipai/adapter-utils/server-utils";
-import { buildAdapterEnvConfig } from "@paperclipai/adapter-utils";
 import type {
   AdapterExecutionContext,
   AdapterExecutionResult,
@@ -38,7 +35,17 @@ import type {
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { buildAgyArgs, describeAgyArgs } from "./args.js";
+import { buildAgyArgs, buildAgyStdinPayload, describeAgyArgs } from "./args.js";
+import {
+  applyConfiguredEnv,
+  hasSettingsArg,
+  isApiFallbackDisabled,
+  parseExtraArgs,
+  resolveAgyModelProvider,
+  resolveApiFallbackModel,
+  resolveGeminiApiKey,
+  type AgyAuthMode,
+} from "./config-env.js";
 import { ADAPTER_TYPE } from "./constants.js";
 import { inferModelProvider, DEFAULT_AGY_MODEL } from "./models.js";
 import {
@@ -50,6 +57,11 @@ import {
   type AgyParsedStream,
 } from "./parse.js";
 import { buildAgyPrompt } from "./prompt.js";
+import {
+  checkAccountQuotaBucket,
+  classifyQuotaBucket,
+  recordRuntimeQuotaExhaustion,
+} from "./quota.js";
 import { sessionCodec } from "./session.js";
 import { describeRunSkillSync, resolveAgySkillRoot, syncSkillsForRun } from "./skills.js";
 
@@ -107,30 +119,6 @@ function applyWakeEnv(env: Record<string, string>, context: Record<string, unkno
   if (wakePayloadJson) env.PAPERCLIP_WAKE_PAYLOAD_JSON = wakePayloadJson;
 }
 
-/**
- * Merge operator-configured env vars into the child env.
- *
- * Two guardrails, matching the first-party adapters: PAPERCLIP_API_KEY may never
- * come from config (the harness-minted run token is the only source of Paperclip
- * API identity), and config may not shadow any PAPERCLIP_* key the runtime has
- * already assigned for this run.
- */
-function applyConfiguredEnv(env: Record<string, string>, config: Record<string, unknown>): void {
-  const configured = buildAdapterEnvConfig(
-    config.envBindings,
-    typeof config.env === "string" ? config.env : null,
-  );
-  // The env field also accepts a plain object form from older agent rows.
-  const objectEnv = typeof config.env === "string" ? {} : parseObject(config.env);
-  for (const [key, rawValue] of Object.entries({ ...objectEnv, ...configured })) {
-    if (isForbiddenConfigEnvKey(key)) continue;
-    if (isPaperclipRuntimeEnvKey(key) && key in env) continue;
-    if (rawValue === null || rawValue === undefined) continue;
-    if (typeof rawValue === "object") continue;
-    env[key] = String(rawValue);
-  }
-}
-
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn } = ctx;
 
@@ -141,12 +129,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
 
   const command = asString(config.command, "agy");
-  const model = asString(config.model, DEFAULT_AGY_MODEL).trim();
+  const modelProvider = resolveAgyModelProvider(config);
+  const configuredModel = asString(config.model, DEFAULT_AGY_MODEL).trim();
+  const configuredFallbackModel = asString(config.fallbackModel, "").trim();
   const effort = asString(config.effort, "").trim();
   const agyAgent = asString(config.agyAgent, "").trim();
   const sandbox = asBoolean(config.sandbox, false);
   const disableSlashCommands = asBoolean(config.disableSlashCommands, false);
-  const extraArgs = asStringArray(config.extraArgs);
+  const extraArgs = parseExtraArgs(config.extraArgs);
   const timeoutSec = asNumber(config.timeoutSec, DEFAULT_TIMEOUT_SEC);
   const graceSec = asNumber(config.graceSec, DEFAULT_GRACE_SEC);
 
@@ -190,12 +180,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         companyId: agent.companyId,
       });
       skillRoot = runSync.root;
-      // Report what landed on every run, not only when something went wrong.
-      // This receipt is the only operator-visible signal that sync ran at all:
-      // the control plane's `usedByAgents[].actualState` is hardcoded null
-      // server-side, so a working sync and a sync that never happened are
-      // otherwise indistinguishable outside the run log. See
-      // `describeRunSkillSync`.
       for (const line of describeRunSkillSync(runSync)) {
         await onLog("stdout", `${line}\n`);
       }
@@ -203,8 +187,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         await onLog("stdout", `[paperclip] skill sync: ${warning}\n`);
       }
     } catch (err) {
-      // A failed sync must not take the run down — the agent still works, it
-      // just may be missing skills, and saying so is more useful than a crash.
       await onLog(
         "stdout",
         `[paperclip] Skill sync failed; the run continues without freshly synced skills: ${
@@ -218,8 +200,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       .catch(() => false);
     if (skillsHomeExists) skillsAddDir = skillRoot.addDir;
   } else if (skillRoot.addDir && executionTargetIsRemote) {
-    // The skill root is a path on the Paperclip host; it does not exist inside
-    // an SSH/sandbox target, so pointing agy at it there would just fail.
     await onLog(
       "stdout",
       `[paperclip] Skills synced to ${skillRoot.skillsHome} are not delivered to remote execution targets; ` +
@@ -245,33 +225,108 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   });
   applyConfiguredEnv(env, config);
 
+  // ── Auth mode & proactive quota fallback ──────────────────────────────────
+  const hostEnv = executionTargetIsRemote ? {} : process.env;
+  const hasGeminiApiKey = resolveGeminiApiKey(env, hostEnv) !== null;
+  const envFallbackModel = asString(
+    env.AGY_FALLBACK_MODEL ?? hostEnv.AGY_FALLBACK_MODEL,
+    "",
+  ).trim();
+  const fallbackAllowed =
+    modelProvider === "" &&
+    hasGeminiApiKey &&
+    !isApiFallbackDisabled(env, hostEnv) &&
+    !hasSettingsArg(extraArgs);
+  const quotaBucket = classifyQuotaBucket(configuredModel);
+
+  let initialAuthMode: AgyAuthMode = modelProvider === "gemini" ? "gemini" : "account";
+  let proactiveFallbackReason: string | null = null;
+
+  if (fallbackAllowed && !executionTargetIsRemote) {
+    const quotaState = await checkAccountQuotaBucket({
+      bucket: quotaBucket,
+      command,
+      env: { ...process.env, ...env },
+    });
+    if (quotaState?.exhausted) {
+      initialAuthMode = "gemini";
+      proactiveFallbackReason = quotaState.reason ?? "Google account quota is exhausted";
+    }
+  }
+
+  const resolveModelForMode = (mode: AgyAuthMode): { model: string; remapped: boolean } => {
+    if (mode === "account") {
+      return { model: configuredModel, remapped: false };
+    }
+    return resolveApiFallbackModel(configuredModel, {
+      configuredFallbackModel,
+      envFallbackModel,
+    });
+  };
+
+  const initialModelChoice = resolveModelForMode(initialAuthMode);
+  if (proactiveFallbackReason) {
+    await onLog(
+      "stdout",
+      `[paperclip] ${proactiveFallbackReason}; routing run directly to Gemini API key fallback` +
+        (initialModelChoice.remapped
+          ? ` (model ${configuredModel} -> ${initialModelChoice.model})`
+          : "") +
+        ".\n",
+    );
+  } else if (initialAuthMode === "gemini" && initialModelChoice.remapped) {
+    await onLog(
+      "stdout",
+      `[paperclip] Model "${configuredModel}" is unavailable on the Gemini API key backend; using "${initialModelChoice.model}".\n`,
+    );
+  }
+
   // ── Session resume decision ───────────────────────────────────────────────
   const runtimeSessionParams =
     sessionCodec.deserialize(runtime.sessionParams ?? runtime.sessionId) ?? {};
   const storedConversationId = asString(runtimeSessionParams.conversationId, "");
   const storedCwd = asString(runtimeSessionParams.cwd, "");
+  const storedAuthMode = asString(runtimeSessionParams.authMode, "");
   const storedRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
 
-  // An agy conversation is bound to the directory it was created in, so a cwd
-  // mismatch means the transcript describes files that are not here.
+  // An agy conversation is bound to both the directory and backend auth mode it
+  // was created under. Legacy rows without authMode were created under Google
+  // account auth (when modelProvider wasn't explicitly "gemini").
+  const effectiveStoredAuthMode: AgyAuthMode | "" =
+    storedAuthMode === "gemini" || storedAuthMode === "account"
+      ? storedAuthMode
+      : modelProvider === "gemini"
+        ? ""
+        : "account";
+  const authModeMatches =
+    effectiveStoredAuthMode.length === 0 || effectiveStoredAuthMode === initialAuthMode;
+
   const cwdMatches =
     storedCwd.length === 0 ||
     path.resolve(storedCwd) === path.resolve(effectiveExecutionCwd);
   const canResume =
     storedConversationId.length > 0 &&
     cwdMatches &&
+    authModeMatches &&
     adapterExecutionTargetSessionMatches(storedRemoteExecution, executionTarget);
   const conversationId = canResume ? storedConversationId : null;
 
   if (storedConversationId.length > 0 && !canResume) {
-    await onLog(
-      "stdout",
-      `[paperclip] agy conversation "${storedConversationId}" was saved for cwd "${storedCwd || "(unset)"}" and will not be resumed in "${effectiveExecutionCwd}". Starting a fresh conversation.\n`,
-    );
+    if (!cwdMatches) {
+      await onLog(
+        "stdout",
+        `[paperclip] agy conversation "${storedConversationId}" was saved for cwd "${storedCwd || "(unset)"}" and will not be resumed in "${effectiveExecutionCwd}". Starting a fresh conversation.\n`,
+      );
+    } else if (!authModeMatches) {
+      await onLog(
+        "stdout",
+        `[paperclip] agy conversation "${storedConversationId}" was saved under "${effectiveStoredAuthMode}" auth and will not be resumed under "${initialAuthMode}". Starting a fresh conversation.\n`,
+      );
+    }
   }
 
-  // ── Prompt ────────────────────────────────────────────────────────────────
-  const built = await buildAgyPrompt({
+  // ── Prompt & Args ─────────────────────────────────────────────────────────
+  const initialBuilt = await buildAgyPrompt({
     config,
     context,
     env,
@@ -281,16 +336,28 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     onLog,
   });
 
-  const commandNotes = [
-    ...describeAgyArgs({ cwd: effectiveExecutionCwd, sandbox, timeoutSec, skillsAddDir }),
-    ...built.notes,
-  ];
+  const runAttempt = async (
+    resumeConversationId: string | null,
+    attemptAuthMode: AgyAuthMode,
+    attemptModel: string,
+    built: Awaited<ReturnType<typeof buildAgyPrompt>>,
+  ) => {
+    const commandNotes = [
+      ...describeAgyArgs({
+        cwd: effectiveExecutionCwd,
+        sandbox,
+        timeoutSec,
+        skillsAddDir,
+        useStdin: true,
+        authMode: attemptAuthMode,
+      }),
+      ...built.notes,
+    ];
 
-  const runAttempt = async (resumeConversationId: string | null) => {
     const args = buildAgyArgs({
       prompt: built.prompt,
       conversationId: resumeConversationId,
-      model,
+      model: attemptModel,
       effort,
       cwd: effectiveExecutionCwd,
       skillsAddDir,
@@ -298,8 +365,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       disableSlashCommands,
       agyAgent,
       timeoutSec,
+      authMode: attemptAuthMode,
       extraArgs,
+      useStdin: true,
     });
+    const stdinPayload = buildAgyStdinPayload(built.prompt);
 
     if (onMeta) {
       await onMeta({
@@ -307,11 +377,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         command,
         cwd: effectiveExecutionCwd,
         commandNotes,
-        // The prompt is the last argument; replace it so logs never carry the
-        // full prompt body twice.
-        commandArgs: args.map((value, index) =>
-          index === args.length - 1 ? `<prompt ${built.prompt.length} chars>` : value,
-        ),
+        commandArgs: args,
         env: buildInvocationEnvForLogs(env),
         prompt: built.prompt,
         promptMetrics: built.promptMetrics,
@@ -322,6 +388,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const proc = await runAdapterExecutionTargetProcess(runId, executionTarget, command, args, {
       cwd,
       env,
+      stdin: stdinPayload,
       timeoutSec,
       graceSec,
       onSpawn,
@@ -329,10 +396,22 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       onRuntimeProgress: ctx.onRuntimeProgress,
     });
 
-    return { proc, parsed: parseAgyJsonl(proc.stdout) };
+    return {
+      proc,
+      parsed: parseAgyJsonl(proc.stdout),
+      authMode: attemptAuthMode,
+      model: attemptModel,
+    };
   };
 
   type Attempt = Awaited<ReturnType<typeof runAttempt>>;
+
+  const isAttemptFailed = (attempt: Attempt): boolean => {
+    const exitFailed = (attempt.proc.exitCode ?? 0) !== 0;
+    const statusFailed = attempt.parsed.status !== null && attempt.parsed.status !== "SUCCESS";
+    const missingResult = attempt.parsed.resultEvent === null;
+    return exitFailed || statusFailed || missingResult;
+  };
 
   const toResult = (attempt: Attempt, isRetry: boolean): AdapterExecutionResult => {
     const { proc, parsed } = attempt;
@@ -348,17 +427,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     });
     const networkUnavailable = isAgyTransientNetworkError(proc.stdout, proc.stderr);
 
-    const resolvedModel = model && model !== DEFAULT_AGY_MODEL ? model : null;
+    const resolvedModel =
+      attempt.model && attempt.model !== DEFAULT_AGY_MODEL ? attempt.model : null;
     const provider = inferModelProvider(resolvedModel ?? "gemini");
 
     // Resume falls back to the stored conversation id only on a first attempt;
     // after a retry the old id is known-stale.
     const resolvedConversationId =
-      parsed.conversationId ?? (isRetry ? null : storedConversationId || null);
+      parsed.conversationId ?? (isRetry ? null : conversationId || null);
     const sessionParams = resolvedConversationId
       ? {
           conversationId: resolvedConversationId,
           cwd: effectiveExecutionCwd,
+          authMode: attempt.authMode,
           ...(workspaceId ? { workspaceId } : {}),
           ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
@@ -382,6 +463,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? ("transient_upstream" as const)
         : null;
 
+    const billingType = attempt.authMode === "gemini" ? ("api" as const) : ("subscription" as const);
+
     if (proc.timedOut) {
       return {
         exitCode: proc.exitCode,
@@ -398,19 +481,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         provider,
         biller: "google",
         model: resolvedModel,
-        billingType: "subscription",
+        billingType,
         resultJson: buildResultJson(parsed, proc.stdout, proc.stderr),
       };
     }
 
-    // agy exits non-zero on failure, but also treat a parsed non-SUCCESS status
-    // as a failure so a zero-exit error surfaces rather than reading as success.
-    const exitFailed = (proc.exitCode ?? 0) !== 0;
-    const statusFailed = parsed.status !== null && parsed.status !== "SUCCESS";
-    // No result event at all means the stream was truncated — the run did not
-    // reach a terminal state, so it must not be reported as success.
     const missingResult = parsed.resultEvent === null;
-    const failed = exitFailed || statusFailed || missingResult;
+    const failed = isAttemptFailed(attempt);
 
     const errorMessage = failed
       ? parsed.errorMessage ??
@@ -437,7 +514,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       provider,
       biller: "google",
       model: resolvedModel,
-      billingType: "subscription",
+      billingType,
       resultJson: buildResultJson(parsed, proc.stdout, proc.stderr),
       summary: parsed.summary,
       // Drop a conversation id that could not be recovered so the next
@@ -446,25 +523,90 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     };
   };
 
-  const initial = await runAttempt(conversationId);
+  let latest = await runAttempt(
+    conversationId,
+    initialAuthMode,
+    initialModelChoice.model,
+    initialBuilt,
+  );
+  let didRetry = false;
+  let freshBuiltCache: Awaited<ReturnType<typeof buildAgyPrompt>> | null =
+    conversationId === null ? initialBuilt : null;
+
+  const getFreshBuilt = async () => {
+    if (!freshBuiltCache) {
+      freshBuiltCache = await buildAgyPrompt({
+        config,
+        context,
+        env,
+        agent: { id: agent.id, companyId: agent.companyId },
+        runId,
+        conversationId: null,
+        onLog,
+      });
+    }
+    return freshBuiltCache;
+  };
 
   // A resume that failed because the conversation is gone is worth exactly one
   // retry from scratch; anything else is a real failure to report.
   if (
     conversationId &&
-    !initial.proc.timedOut &&
-    (initial.proc.exitCode ?? 0) !== 0 &&
-    isAgySessionUnrecoverableError(initial.proc.stdout, initial.proc.stderr)
+    !latest.proc.timedOut &&
+    (latest.proc.exitCode ?? 0) !== 0 &&
+    isAgySessionUnrecoverableError(latest.proc.stdout, latest.proc.stderr)
   ) {
     await onLog(
       "stdout",
       `[paperclip] agy conversation "${conversationId}" is unavailable; retrying with a fresh conversation.\n`,
     );
-    const retry = await runAttempt(null);
-    return toResult(retry, true);
+    didRetry = true;
+    latest = await runAttempt(null, initialAuthMode, initialModelChoice.model, await getFreshBuilt());
   }
 
-  return toResult(initial, false);
+  // Reactive fallback: if the Google account run failed due to quota/rate limit,
+  // record the cooldown (so all other agents skip the exhausted plan) and retry
+  // once on the Gemini API key backend.
+  const latestQuotaExhausted = detectAgyQuotaExhausted({
+    stdout: latest.proc.stdout,
+    stderr: latest.proc.stderr,
+    parsed: latest.parsed,
+  });
+
+  if (
+    latest.authMode === "account" &&
+    !latest.proc.timedOut &&
+    isAttemptFailed(latest) &&
+    latestQuotaExhausted
+  ) {
+    if (fallbackAllowed) {
+      const recorded = await recordRuntimeQuotaExhaustion({
+        bucket: quotaBucket,
+        command,
+        env: { ...process.env, ...env },
+        stdout: latest.proc.stdout,
+        stderr: latest.proc.stderr,
+      });
+      const fallbackChoice = resolveModelForMode("gemini");
+      await onLog(
+        "stdout",
+        `[paperclip] ${recorded.reason ?? "Google account quota exhausted"}; retrying run on Gemini API key fallback` +
+          (fallbackChoice.remapped
+            ? ` (model ${configuredModel} -> ${fallbackChoice.model})`
+            : "") +
+          ".\n",
+      );
+      didRetry = true;
+      latest = await runAttempt(null, "gemini", fallbackChoice.model, await getFreshBuilt());
+    } else if (modelProvider === "" && !hasGeminiApiKey) {
+      await onLog(
+        "stdout",
+        "[paperclip] Google account quota exhausted, and GEMINI_API_KEY is not set in host env or agent config for API fallback.\n",
+      );
+    }
+  }
+
+  return toResult(latest, didRetry);
 }
 
 function buildResultJson(
@@ -474,6 +616,7 @@ function buildResultJson(
 ): Record<string, unknown> {
   if (parsed.resultEvent) {
     return {
+      conversationContinuation: "continue_conversation_v1",
       ...parsed.resultEvent,
       ...(parsed.thinkingTokens !== null ? { thinking_tokens: parsed.thinkingTokens } : {}),
       ...(parsed.tools.length > 0
@@ -482,5 +625,10 @@ function buildResultJson(
       ...(parsed.malformedLines > 0 ? { malformed_stream_lines: parsed.malformedLines } : {}),
     };
   }
-  return { stdout, stderr, ...(parsed.malformedLines > 0 ? { malformed_stream_lines: parsed.malformedLines } : {}) };
+  return {
+    conversationContinuation: "continue_conversation_v1",
+    stdout,
+    stderr,
+    ...(parsed.malformedLines > 0 ? { malformed_stream_lines: parsed.malformedLines } : {}),
+  };
 }

@@ -270,12 +270,19 @@ const AUTH_PATTERNS: RegExp[] = [
   /\bunauthenticated\b/i,
   /\bunauthorized\b/i,
   /credentials?\s+(?:not\s+found|missing|expired|invalid)/i,
+  /GEMINI_API_KEY[^\n]{0,80}not\s+set/i,
+  /api[_\s-]?key[^\n]{0,40}(?:invalid|missing|not\s+(?:set|valid))/i,
   /(?:run|use)\s+`?agy\s+(?:login|auth)/i,
   /\b401\b/,
 ];
 
 const QUOTA_PATTERNS: RegExp[] = [
-  /\bquota\s+(?:exceeded|exhausted)/i,
+  /\bquota\s+(?:exceeded|exhausted|reached|limit|will\s+reset)/i,
+  /\bout\s+of\s+quota\b/i,
+  /\b(?:weekly|five[- ]?hour|usage)\s+limit\s+(?:reached|exceeded|exhausted|remaining:\s*0%)/i,
+  /\bexhausted\s+(?:your\s+)?(?:capacity|quota|limit)/i,
+  /\bcredits?\s+balance\s+is\s+too\s+low/i,
+  /\binsufficient\s+(?:ai\s+)?credits?\b/i,
   /\brate\s?limit(?:ed|s)?\b/i,
   /resource[_\s]exhausted/i,
   /too\s+many\s+requests/i,
