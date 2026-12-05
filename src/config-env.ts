@@ -1,7 +1,7 @@
 /**
  * Helpers for parsing operator-configured environment variables, extra CLI
- * arguments, authentication mode, and API-fallback model mapping from
- * Paperclip's `adapterConfig`.
+ * arguments, orthogonal authentication / fallback / low-cost preferences, and
+ * live API-fallback model resolution from Paperclip's `adapterConfig`.
  */
 
 import { buildAdapterEnvConfig } from "@paperclipai/adapter-utils";
@@ -12,32 +12,113 @@ import {
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
 
+import {
+  normalizeAuthMode,
+  normalizeLowCostMode,
+  resolveEffectiveGlobalSettings,
+  type AgyAuthMode,
+  type AgyGlobalConfigFile,
+  type AgyLowCostMode,
+} from "./global-config.js";
+
+export type { AgyAuthMode, AgyLowCostMode } from "./global-config.js";
+
 /**
- * Operator preference in agent config:
- * - `""` (default): Auto — use Google account plan, automatically fall back to
- *   Gemini API key when account quota is exhausted (if GEMINI_API_KEY is set).
- * - `"account"`: Google account plan only (never fall back to API key).
- * - `"gemini"`: Always use Gemini API key (Google AI Studio).
+ * Raw per-agent value stored in `config.modelProvider`:
+ * - `""`: inherit global default (`AGY_AUTH_METHOD` / `~/.agy-paperclip/config.json`, built-in `"account"`).
+ * - `"account"`: Google account plan.
+ * - `"gemini"`: Gemini API key (Google AI Studio).
  */
 export type AgyModelProvider = "" | "account" | "gemini";
-
-/** Effective backend for a single `agy` invocation. */
-export type AgyAuthMode = "account" | "gemini";
 
 export const AGY_GEMINI_SETTINGS_JSON = '{"modelProvider":"gemini"}';
 export const AGY_ACCOUNT_SETTINGS_JSON = '{"modelProvider":""}';
 
 const DEFAULT_FALLBACK_MODEL_FOR_UNSUPPORTED = "gemini-4-neon-xhigh";
 
+export interface AgyResolvedAgentPreferences {
+  authMethod: AgyAuthMode;
+  fallbackToGeminiApiKey: boolean;
+  lowCostMode: AgyLowCostMode;
+  fallbackModel: string;
+  batchTurnTimeoutSec: number;
+  batchCoalesceMs: number;
+  flexMaxRetries: number;
+}
+
 /**
- * Resolve the configured agy authentication preference.
- * Empty string / `"auto"` selects automatic Google-account-with-API-fallback.
+ * Resolve the raw per-agent `modelProvider` field (`""` means inherit global).
  */
 export function resolveAgyModelProvider(config: Record<string, unknown>): AgyModelProvider {
   const raw = asString(config.modelProvider, "").trim().toLowerCase();
   if (raw === "gemini") return "gemini";
   if (raw === "account") return "account";
   return "";
+}
+
+/**
+ * Resolve per-agent + global effective preferences cleanly so per-agent UI
+ * selections override global env / `~/.agy-paperclip/config.json`, while unset
+ * fields stay in sync with the global defaults.
+ */
+export function resolveEffectiveAgentPreferences(
+  config: Record<string, unknown>,
+  opts?: {
+    env?: Record<string, string | undefined>;
+    hostEnv?: NodeJS.ProcessEnv;
+    configPath?: string;
+    fileConfig?: AgyGlobalConfigFile;
+  },
+): AgyResolvedAgentPreferences {
+  const globalSettings = resolveEffectiveGlobalSettings(opts);
+
+  const perAgentAuth = normalizeAuthMode(config.modelProvider ?? config.authMethod);
+  const authMethod: AgyAuthMode = perAgentAuth ?? globalSettings.authMethod;
+
+  // Resolve fallbackToGeminiApiKey:
+  // explicit per-agent ("enabled"/"disabled"/boolean) > legacy modelProvider="account" with no explicit field > global default
+  let fallbackToGeminiApiKey = globalSettings.fallbackToGeminiApiKey;
+  const rawFallback = config.fallbackToGeminiApiKey;
+  if (typeof rawFallback === "boolean") {
+    fallbackToGeminiApiKey = rawFallback;
+  } else if (typeof rawFallback === "string") {
+    const lower = rawFallback.trim().toLowerCase();
+    if (lower === "enabled" || lower === "true" || lower === "yes" || lower === "1") {
+      fallbackToGeminiApiKey = true;
+    } else if (lower === "disabled" || lower === "false" || lower === "no" || lower === "0") {
+      fallbackToGeminiApiKey = false;
+    }
+  } else if (
+    rawFallback === undefined &&
+    typeof config.modelProvider === "string" &&
+    config.modelProvider.trim().toLowerCase() === "account"
+  ) {
+    // Preserve backward compatibility with agents pinned to "account" (Google account only)
+    fallbackToGeminiApiKey = false;
+  }
+
+  const perAgentLowCost = normalizeLowCostMode(config.lowCostMode ?? config.apiTier);
+  const lowCostMode: AgyLowCostMode = perAgentLowCost ?? globalSettings.lowCostMode;
+
+  const perAgentFallbackModel = asString(config.fallbackModel, "").trim();
+  const fallbackModel = perAgentFallbackModel || globalSettings.fallbackModel;
+
+  const perAgentBatchTimeout =
+    typeof config.batchTurnTimeoutSec === "number" &&
+    Number.isFinite(config.batchTurnTimeoutSec) &&
+    config.batchTurnTimeoutSec > 0
+      ? config.batchTurnTimeoutSec
+      : null;
+
+  return {
+    authMethod,
+    fallbackToGeminiApiKey,
+    lowCostMode,
+    fallbackModel,
+    batchTurnTimeoutSec: perAgentBatchTimeout ?? globalSettings.batchTurnTimeoutSec,
+    batchCoalesceMs: globalSettings.batchCoalesceMs,
+    flexMaxRetries: globalSettings.flexMaxRetries,
+  };
 }
 
 /**
@@ -76,36 +157,40 @@ export function resolveGeminiApiKey(
 }
 
 /**
- * True for models that only exist on the Google account backend and are absent
- * from the Google AI Studio (`modelProvider: "gemini"`) model catalog.
+ * Static fallback heuristic for models that only exist on the Google account
+ * backend. Prefer checking live `catalog.geminiApiModelIds` when available.
  */
-export function isAccountOnlyModel(model: string): boolean {
-  const m = model.trim().toLowerCase();
-  if (m.length === 0 || m === "auto") return false;
+export function isAccountOnlyModel(
+  model: string,
+  liveGeminiApiModelIds?: ReadonlySet<string>,
+): boolean {
+  const m = model.trim();
+  if (m.length === 0 || m.toLowerCase() === "auto") return false;
+  if (liveGeminiApiModelIds && liveGeminiApiModelIds.size > 0) {
+    return !liveGeminiApiModelIds.has(m);
+  }
+  const lower = m.toLowerCase();
   return (
-    /^gemini-pro-orchestrator(?:$|-)/i.test(m) ||
-    m.startsWith("claude") ||
-    m.startsWith("gpt") ||
-    m.startsWith("o1") ||
-    m.startsWith("o3")
+    /^gemini-pro-orchestrator(?:$|-)/i.test(lower) ||
+    lower.startsWith("claude") ||
+    lower.startsWith("gpt") ||
+    lower.startsWith("o1") ||
+    lower.startsWith("o3")
   );
 }
 
 /**
  * Resolve which model to pass to `agy` when running on the Gemini API key
- * fallback backend.
- *
- * - An explicit per-agent `fallbackModel` always wins during fallback.
- * - Shared Gemini models (`gemini-4-carbon-high`, `gemini-4-hydrogen-high`,
- *   `gemini-4-neon-*`, `auto`) are kept unchanged.
- * - Account-only models (`gemini-pro-orchestrator-*`, `claude-*`, `gpt-*`) are
- *   mapped to their closest Gemini API equivalent (or `AGY_FALLBACK_MODEL`).
+ * backend. Uses live `geminiApiModelIds` when available so model mappings stay
+ * in sync with current model availability.
  */
 export function resolveApiFallbackModel(
   model: string,
   opts?: {
     configuredFallbackModel?: string;
     envFallbackModel?: string;
+    liveGeminiApiModelIds?: ReadonlySet<string>;
+    pickLiveEquivalent?: (requested: string) => string | null;
   },
 ): { model: string; remapped: boolean } {
   const trimmed = model.trim();
@@ -114,13 +199,18 @@ export function resolveApiFallbackModel(
     return { model: explicit, remapped: explicit !== trimmed };
   }
 
-  if (!isAccountOnlyModel(trimmed)) {
+  if (!isAccountOnlyModel(trimmed, opts?.liveGeminiApiModelIds)) {
     return { model: trimmed, remapped: false };
   }
 
   const envOverride = opts?.envFallbackModel?.trim() ?? "";
   if (envOverride.length > 0) {
     return { model: envOverride, remapped: envOverride !== trimmed };
+  }
+
+  const liveMatch = opts?.pickLiveEquivalent?.(trimmed);
+  if (liveMatch && liveMatch.trim().length > 0) {
+    return { model: liveMatch.trim(), remapped: liveMatch.trim() !== trimmed };
   }
 
   const lower = trimmed.toLowerCase();
@@ -203,7 +293,6 @@ export function parseExtraArgs(raw: unknown): string[] {
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-/** Strip one pair of matching surrounding single or double quotes from a value. */
 function stripOuterQuotes(value: string): string {
   const trimmed = value.trim();
   if (
@@ -216,11 +305,6 @@ function stripOuterQuotes(value: string): string {
   return trimmed;
 }
 
-/**
- * Parse a multiline `KEY=VALUE` textarea string, forgiving optional `export `
- * prefixes and matching outer quotes around values (common when copy-pasting
- * from CLI docs).
- */
 function parseEnvTextarea(text: string): Record<string, string> {
   const result: Record<string, string> = {};
   for (const rawLine of text.split(/\r?\n/)) {
@@ -238,10 +322,6 @@ function parseEnvTextarea(text: string): Record<string, string> {
   return result;
 }
 
-/**
- * Unwrap a single configured env entry to a string, or null when it is an
- * unresolved secret reference or unsupported object.
- */
 function unwrapEnvValue(rawValue: unknown): string | null {
   if (rawValue === null || rawValue === undefined) return null;
   if (typeof rawValue === "string") return rawValue;
@@ -261,10 +341,6 @@ function unwrapEnvValue(rawValue: unknown): string | null {
  * Merge operator-configured env vars from `config.env` (either `KEY=VALUE`
  * lines from the WebUI textarea or a resolved/binding map) and
  * `config.envBindings` into `env`.
- *
- * Guardrails matching the first-party adapters: `PAPERCLIP_API_KEY` may never
- * come from config, and config may not shadow any `PAPERCLIP_*` key the
- * runtime has already assigned for this run.
  */
 export function applyConfiguredEnv(
   env: Record<string, string>,

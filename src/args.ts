@@ -11,6 +11,7 @@
 
 import path from "node:path";
 
+import { DEFAULT_AGY_MODES, DEFAULT_EFFORT_LEVELS } from "./cli-capabilities.js";
 import {
   AGY_ACCOUNT_SETTINGS_JSON,
   AGY_GEMINI_SETTINGS_JSON,
@@ -25,8 +26,14 @@ export interface BuildAgyArgsInput {
   conversationId: string | null;
   /** Resolved model id, or "" / "auto" to let agy choose. */
   model: string;
-  /** "low" | "medium" | "high", or "" to leave unset. */
+  /** Reasoning effort tier (live-synced from `agy --help`), or "" to leave unset. */
   effort: string;
+  /** Optional CLI execution mode (live-synced from `agy --help`), or "" to leave unset. */
+  mode?: string;
+  /** Optional live effort levels parsed from `agy --help`. */
+  validEffortLevels?: readonly string[];
+  /** Optional live modes parsed from `agy --help`. */
+  validModes?: readonly string[];
   /** Absolute working directory the run must operate in. */
   cwd: string;
   /**
@@ -58,17 +65,23 @@ export function buildAgyStdinPayload(prompt: string): string {
 export const AGY_AUTO_MODEL = "auto";
 
 /**
- * Every model agy currently exposes bakes reasoning effort into its id
- * (`gemini-3.8-flash-high`, `gpt-oss-120b-medium`, ...). agy rejects `--model`
- * plus `--effort` together unless the two happen to agree, so the adapter
- * must never send both. This detects the effort-suffixed models (everything
- * except `auto`, `claude-sonnet-4-6` and `claude-opus-4-6-thinking` today) so
- * `--effort` can be suppressed for them regardless of what the config field
- * says.
+ * Detect whether a model id already bakes a reasoning effort tier into its
+ * suffix (derived dynamically from the live `effortLevels` list) or is an
+ * orchestrator model that rejects `--effort`.
  */
-export function modelHasEffortSuffix(model: string): boolean {
+export function modelHasEffortSuffix(
+  model: string,
+  effortLevels: readonly string[] = DEFAULT_EFFORT_LEVELS,
+): boolean {
   const m = model.trim();
-  return /-(?:low|medium|high|xhigh)$/i.test(m) || /^gemini-pro-orchestrator(?:-|$)/i.test(m);
+  if (!m) return false;
+  if (/^gemini-pro-orchestrator(?:-|$)/i.test(m)) return true;
+  const escaped = effortLevels
+    .map((level) => level.trim().toLowerCase())
+    .filter(Boolean)
+    .map((level) => level.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (escaped.length === 0) return false;
+  return new RegExp(`-(?:${escaped.join("|")})$`, "i").test(m);
 }
 
 /**
@@ -92,12 +105,28 @@ export function buildAgyArgs(input: BuildAgyArgsInput): string[] {
   const model = input.model.trim();
   if (model.length > 0 && model !== AGY_AUTO_MODEL) args.push("--model", model);
 
+  const allowedEfforts = (
+    input.validEffortLevels && input.validEffortLevels.length > 0
+      ? input.validEffortLevels
+      : DEFAULT_EFFORT_LEVELS
+  ).map((level) => level.trim().toLowerCase());
   const effort = input.effort.trim().toLowerCase();
   // Never pass --effort alongside a model id that already encodes it — agy
-  // rejects the run outright unless the two happen to match. See
-  // modelHasEffortSuffix() above.
-  if ((effort === "low" || effort === "medium" || effort === "high") && !modelHasEffortSuffix(model)) {
+  // rejects the run outright unless the two happen to match.
+  if (
+    effort.length > 0 &&
+    allowedEfforts.includes(effort) &&
+    !modelHasEffortSuffix(model, allowedEfforts)
+  ) {
     args.push("--effort", effort);
+  }
+
+  const allowedModes = (
+    input.validModes && input.validModes.length > 0 ? input.validModes : DEFAULT_AGY_MODES
+  ).map((m) => m.trim().toLowerCase());
+  const mode = (input.mode ?? "").trim().toLowerCase();
+  if (mode.length > 0 && allowedModes.includes(mode)) {
+    args.push("--mode", mode);
   }
 
   const agyAgent = input.agyAgent.trim();

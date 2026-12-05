@@ -14,6 +14,7 @@ import { getConfigSchema } from "./config-schema.js";
 import { ADAPTER_LABEL, ADAPTER_TYPE } from "./constants.js";
 import { execute } from "./execute.js";
 import { DEFAULT_AGY_MODEL, listAgyModels, modelProfiles, models, refreshAgyModels } from "./models.js";
+import { getAgyQuotaWindows } from "./quota.js";
 import { sessionCodec, sessionManagement } from "./session.js";
 import { listSkills, syncSkills } from "./skills.js";
 import { testEnvironment } from "./test-environment.js";
@@ -23,8 +24,6 @@ function getRuntimeCommandSpec(config: Record<string, unknown>): AdapterRuntimeC
   return {
     command,
     detectCommand: command,
-    // agy ships as a single large binary rather than an npm package, so there is
-    // no safe generic install snippet to emit here.
     installCommand: null,
   };
 }
@@ -43,20 +42,16 @@ export function createServerAdapter(): ServerAdapterModule {
     models,
     listModels: () => listAgyModels(),
     refreshModels: () => refreshAgyModels(),
+    getQuotaWindows: () => getAgyQuotaWindows(),
     modelProfiles,
     getConfigSchema,
     getRuntimeCommandSpec,
     agentConfigurationDoc,
     listSkills,
     syncSkills,
-    // Paperclip may mint a local agent JWT so the agent can call the control plane.
     supportsLocalAgentJwt: true,
-    // External adapters must opt in explicitly; this adapter reads
-    // config.instructionsFilePath and prepends the bundle to the run prompt.
     supportsInstructionsBundle: true,
     instructionsPathKey: "instructionsFilePath",
-    // agy scans a skills directory rather than reading config, so Paperclip must
-    // materialize runtime skill entries on disk before syncSkills can link them.
     requiresMaterializedRuntimeSkills: true,
   };
   return adapter as ServerAdapterModule;
@@ -81,6 +76,35 @@ export {
 export type { AgySkillRoot, AgySkillScope, RunSkillSync } from "./skills.js";
 export { buildAgyArgs, buildAgyStdinPayload, describeAgyArgs, resolveAgyPrintTimeoutSec } from "./args.js";
 export {
+  clearCliCapabilitiesCache,
+  DEFAULT_AGY_MODES,
+  DEFAULT_EFFORT_LEVELS,
+  formatEffortLabel,
+  formatModeLabel,
+  getAgyCliCapabilities,
+  parseAgyHelpOutput,
+  stripEffortSuffix,
+} from "./cli-capabilities.js";
+export type { AgyCliCapabilities } from "./cli-capabilities.js";
+export {
+  DEFAULT_BATCH_COALESCE_MS,
+  DEFAULT_BATCH_TURN_TIMEOUT_SEC,
+  DEFAULT_FLEX_MAX_RETRIES,
+  defaultGlobalConfigPath,
+  formatAuthModeLabel,
+  formatLowCostModeLabel,
+  normalizeAuthMode,
+  normalizeLowCostMode,
+  readGlobalConfigFile,
+  resolveEffectiveGlobalSettings,
+} from "./global-config.js";
+export type {
+  AgyAuthMode,
+  AgyEffectiveGlobalSettings,
+  AgyGlobalConfigFile,
+  AgyLowCostMode,
+} from "./global-config.js";
+export {
   AGY_ACCOUNT_SETTINGS_JSON,
   AGY_GEMINI_SETTINGS_JSON,
   applyConfiguredEnv,
@@ -90,14 +114,39 @@ export {
   parseExtraArgs,
   resolveAgyModelProvider,
   resolveApiFallbackModel,
+  resolveEffectiveAgentPreferences,
   resolveGeminiApiKey,
 } from "./config-env.js";
-export type { AgyAuthMode, AgyModelProvider } from "./config-env.js";
+export type { AgyModelProvider, AgyResolvedAgentPreferences } from "./config-env.js";
+export {
+  extractBatchInlinedResponses,
+  startGeminiLowCostProxy,
+} from "./gemini-proxy.js";
+export type {
+  GeminiProxyLease,
+  GeminiProxyLeaseOptions,
+  GeminiProxyStats,
+  ProxyActiveLowCostMode,
+} from "./gemini-proxy.js";
+export {
+  clearModelCatalogCache,
+  discoverAgyModelCatalog,
+  fetchGeminiApiModelsMetadata,
+  inferModelProvider,
+  listAgyModels,
+  parseAgyModelsOutput,
+  parseGeminiApiModelsMetadata,
+  pickCheapestModelFromCatalog,
+  pickLiveGeminiApiEquivalent,
+  refreshAgyModels,
+} from "./models.js";
+export type { AgyModelCatalog, AgyModelEntry, GeminiApiModelMeta } from "./models.js";
 export {
   checkAccountQuotaBucket,
   classifyQuotaBucket,
   clearMemoryQuotaCache,
   extractResetTimestampFromText,
+  getAgyQuotaWindows,
   isBucketStateFresh,
   parseAgyUsageOutput,
   probeAccountUsage,

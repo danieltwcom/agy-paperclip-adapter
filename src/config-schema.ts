@@ -1,20 +1,54 @@
 /**
  * Declarative config schema. Paperclip renders these fields in the agent
- * settings form, so the adapter needs no React code.
+ * settings form and refreshes `getConfigSchema()` every 30s, so live models,
+ * live `agy --help` parameter enums, and effective global settings stay
+ * automatically in sync with the UI.
  */
 
 import type { AdapterConfigSchema, ConfigFieldOption } from "@paperclipai/adapter-utils";
 
-import { DEFAULT_AGY_MODEL, listAgyModels } from "./models.js";
+import {
+  formatEffortLabel,
+  formatModeLabel,
+  getAgyCliCapabilities,
+} from "./cli-capabilities.js";
+import {
+  DEFAULT_BATCH_TURN_TIMEOUT_SEC,
+  formatAuthModeLabel,
+  formatLowCostModeLabel,
+  resolveEffectiveGlobalSettings,
+} from "./global-config.js";
+import { DEFAULT_AGY_MODEL, discoverAgyModelCatalog } from "./models.js";
 
 export async function getConfigSchema(): Promise<AdapterConfigSchema> {
-  // Resolve the live model list here so the dropdown reflects what the
-  // installed agy actually offers.
-  const discovered = await listAgyModels();
-  const modelOptions: ConfigFieldOption[] = discovered.map((model) => ({
+  const [catalog, caps] = await Promise.all([
+    discoverAgyModelCatalog(),
+    getAgyCliCapabilities(),
+  ]);
+  const globalDefaults = resolveEffectiveGlobalSettings();
+
+  const modelOptions: ConfigFieldOption[] = catalog.models.map((model) => ({
     label: model.label,
     value: model.id,
   }));
+
+  const effortOptions: ConfigFieldOption[] = [
+    { label: "Adapter default (unset)", value: "" },
+    ...caps.effortLevels.map((level) => ({
+      label: formatEffortLabel(level),
+      value: level,
+    })),
+  ];
+
+  const modeOptions: ConfigFieldOption[] = [
+    { label: "CLI default (unset)", value: "" },
+    ...caps.modes.map((mode) => ({
+      label: formatModeLabel(mode),
+      value: mode,
+    })),
+  ];
+
+  const globalFallbackLabel = globalDefaults.fallbackToGeminiApiKey ? "Enabled" : "Disabled";
 
   return {
     fields: [
@@ -28,17 +62,60 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
       },
       {
         key: "modelProvider",
-        label: "Model provider / Auth",
+        label: "Authentication method",
         type: "select",
         options: [
-          { label: "Auto: Google account, fallback to Gemini API key", value: "" },
-          { label: "Google account only (no API fallback)", value: "account" },
-          { label: "Gemini API key only (Google AI Studio)", value: "gemini" },
+          {
+            label: `Use global default (Currently: ${formatAuthModeLabel(globalDefaults.authMethod)})`,
+            value: "",
+          },
+          { label: "Google account (local agy login)", value: "account" },
+          { label: "Gemini API key (Google AI Studio)", value: "gemini" },
         ],
         default: "",
         hint:
-          "Default (Auto) uses your Google account plan and automatically falls back to GEMINI_API_KEY " +
-          "(from host env or Paperclip Secrets) whenever Google account quota is exhausted, switching back once quota resets.",
+          "Primary authentication backend for this agent. Set globally via AGY_AUTH_METHOD=account|gemini " +
+          "(in ~/.paperclip/instances/default/.env or host env) or ~/.agy-paperclip/config.json.",
+        group: "Runtime",
+      },
+      {
+        key: "fallbackToGeminiApiKey",
+        label: "Fallback to Gemini API key on quota exhaustion",
+        type: "select",
+        options: [
+          {
+            label: `Use global default (Currently: ${globalFallbackLabel})`,
+            value: "",
+          },
+          { label: "Enabled — fall back to GEMINI_API_KEY when account quota is exhausted", value: "enabled" },
+          { label: "Disabled — never fall back to GEMINI_API_KEY", value: "disabled" },
+        ],
+        default: "",
+        hint:
+          "Default is Disabled. Opt in per-agent here, or enable globally for all agents by setting " +
+          "AGY_FALLBACK_TO_GEMINI_API_KEY=true in ~/.paperclip/instances/default/.env (or host env) " +
+          "or {\"fallbackToGeminiApiKey\": true} in ~/.agy-paperclip/config.json (hot-reloaded without restarting Paperclip).",
+        group: "Runtime",
+      },
+      {
+        key: "lowCostMode",
+        label: "Low-cost mode (50% off Gemini API)",
+        type: "select",
+        options: [
+          {
+            label: `Use global default (Currently: ${formatLowCostModeLabel(globalDefaults.lowCostMode)})`,
+            value: "",
+          },
+          { label: "Off — Standard pricing (fastest)", value: "off" },
+          { label: "Auto — 50% off (Flex streaming, falls back to Batch API on 503)", value: "auto" },
+          { label: "Flex — 50% off (synchronous streaming, retries on 503)", value: "flex" },
+          { label: "Batch API — 50% off (async queue + cross-agent batching)", value: "batch" },
+        ],
+        default: "",
+        hint:
+          "Independent of auth method: strictly stays at 50% off whenever executing via Gemini API key " +
+          "(never escalates to full-price Standard), and is preserved as a no-op on Google account subscription. " +
+          "Enable globally via AGY_LOW_COST_MODE=auto|flex|batch in ~/.paperclip/instances/default/.env or ~/.agy-paperclip/config.json.",
         group: "Runtime",
       },
       {
@@ -47,7 +124,9 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         type: "combobox",
         options: modelOptions,
         default: DEFAULT_AGY_MODEL,
-        hint: "Leave on the default to let agy choose. Antigravity fronts Gemini, Claude and GPT-OSS models.",
+        hint:
+          `Live-synced from installed agy${caps.version ? ` (${caps.version})` : ""} across available backends. ` +
+          "Leave on the default to let agy choose.",
         group: "Runtime",
       },
       {
@@ -55,26 +134,28 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         label: "API fallback model (optional)",
         type: "text",
         hint:
-          "Optional model id used only when falling back to Gemini API key. Leave blank to keep Gemini models as-is " +
-          "and auto-map account-only models (e.g. gemini-pro-orchestrator-neon -> gemini-4-neon-xhigh).",
+          "Optional model id used when executing on Gemini API key. Leave blank to keep supported Gemini models as-is " +
+          "and auto-resolve account-only models against the live Gemini API model catalog.",
         group: "Runtime",
       },
       {
         key: "effort",
         label: "Reasoning effort",
         type: "select",
-        options: [
-          { label: "Adapter default (unset)", value: "" },
-          { label: "Low", value: "low" },
-          { label: "Medium", value: "medium" },
-          { label: "High", value: "high" },
-        ],
+        options: effortOptions,
         default: "",
         hint:
-          "Maps to agy --effort. Ignored for models whose id already encodes an effort tier " +
-          "(e.g. gemini-3.8-flash-high) — agy rejects --model plus --effort together, so the " +
-          "adapter drops --effort for those. Only \"auto\", claude-sonnet-4-6 and " +
-          "claude-opus-4-6-thinking take an explicit effort value today.",
+          `Maps to agy --effort (${caps.effortLevels.join("|")}). Automatically suppressed for models whose id ` +
+          "already encodes an effort tier.",
+        group: "Runtime",
+      },
+      {
+        key: "mode",
+        label: "Execution mode",
+        type: "select",
+        options: modeOptions,
+        default: "",
+        hint: `Maps to agy --mode (${caps.modes.join(", ")}). Leave unset to use agy's default.`,
         group: "Runtime",
       },
       {
@@ -162,7 +243,17 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         key: "env",
         label: "Environment variables",
         type: "textarea",
-        hint: "KEY=VALUE per line, passed to the agy child process (e.g. GEMINI_API_KEY=... when using Gemini API key auth).",
+        hint: "KEY=VALUE per line, passed to the agy child process (e.g. GEMINI_API_KEY=... or Paperclip Secrets).",
+        group: "Advanced",
+      },
+      {
+        key: "batchTurnTimeoutSec",
+        label: "Batch API per-turn wait cap (seconds)",
+        type: "number",
+        default: DEFAULT_BATCH_TURN_TIMEOUT_SEC,
+        hint:
+          "Maximum seconds the local Batch proxy waits for a single Batch API job before cancelling it " +
+          "(never escalates to Standard pricing). Global override: AGY_BATCH_TURN_TIMEOUT_SEC.",
         group: "Advanced",
       },
       {
