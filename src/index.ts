@@ -34,7 +34,7 @@ function getRuntimeCommandSpec(config: Record<string, unknown>): AdapterRuntimeC
  * the package's main entry under exactly this name.
  */
 export function createServerAdapter(): ServerAdapterModule {
-  return {
+  const adapter = {
     type: ADAPTER_TYPE,
     execute,
     testEnvironment,
@@ -59,6 +59,7 @@ export function createServerAdapter(): ServerAdapterModule {
     // materialize runtime skill entries on disk before syncSkills can link them.
     requiresMaterializedRuntimeSkills: true,
   };
+  return adapter as ServerAdapterModule;
 }
 
 export default createServerAdapter;
@@ -78,7 +79,37 @@ export {
   SKILL_SYNC_LOG_PREFIX,
 } from "./skills.js";
 export type { AgySkillRoot, AgySkillScope, RunSkillSync } from "./skills.js";
-export { buildAgyArgs, describeAgyArgs, resolveAgyPrintTimeoutSec } from "./args.js";
+export { buildAgyArgs, buildAgyStdinPayload, describeAgyArgs, resolveAgyPrintTimeoutSec } from "./args.js";
+export {
+  AGY_ACCOUNT_SETTINGS_JSON,
+  AGY_GEMINI_SETTINGS_JSON,
+  applyConfiguredEnv,
+  hasSettingsArg,
+  isAccountOnlyModel,
+  isApiFallbackDisabled,
+  parseExtraArgs,
+  resolveAgyModelProvider,
+  resolveApiFallbackModel,
+  resolveGeminiApiKey,
+} from "./config-env.js";
+export type { AgyAuthMode, AgyModelProvider } from "./config-env.js";
+export {
+  checkAccountQuotaBucket,
+  classifyQuotaBucket,
+  clearMemoryQuotaCache,
+  extractResetTimestampFromText,
+  isBucketStateFresh,
+  parseAgyUsageOutput,
+  probeAccountUsage,
+  recordRuntimeQuotaExhaustion,
+  summarizeQuotaWindows,
+} from "./quota.js";
+export type {
+  AgyBucketQuotaState,
+  AgyQuotaBucket,
+  AgyQuotaSnapshot,
+  AgyQuotaWindow,
+} from "./quota.js";
 export {
   parseAgyJsonl,
   isAgySuccessResult,

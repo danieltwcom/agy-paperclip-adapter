@@ -10,7 +10,17 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-import type { AdapterModel, AdapterModelProfileDefinition } from "@paperclipai/adapter-utils";
+import type { AdapterModel } from "@paperclipai/adapter-utils";
+
+import { AGY_ACCOUNT_SETTINGS_JSON } from "./config-env.js";
+
+export interface AdapterModelProfileDefinition {
+  key: string;
+  label: string;
+  description?: string;
+  adapterConfig: Record<string, unknown>;
+  source?: string;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -39,9 +49,9 @@ export const models: AdapterModel[] = [
 export const modelProfiles: AdapterModelProfileDefinition[] = [
   {
     key: "cheap",
-    label: "Gemini 3.8 Flash (Low)",
+    label: "Gemini 4 Hydrogen (Low)",
     description: "Cheapest Antigravity lane — use for mechanical or high-volume subtasks.",
-    adapterConfig: { model: "gemini-3.8-flash-low" },
+    adapterConfig: { model: "gemini-4-hydrogen-low" },
     source: "adapter_default",
   },
 ];
@@ -69,14 +79,24 @@ const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
 let modelCache: { models: AdapterModel[]; fetchedAt: number } | null = null;
 
 async function discoverModels(command: string): Promise<AdapterModel[]> {
-  const { stdout } = await execFileAsync(command, ["models"], {
-    timeout: 30_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  const discovered = parseAgyModelsOutput(stdout);
-  if (discovered.length === 0) return [];
-  // Keep the "auto" sentinel first so the UI default stays reachable.
-  return [{ id: DEFAULT_AGY_MODEL, label: "Antigravity default (agy chooses)" }, ...discovered];
+  // Prefer the Google account catalog so account-only models (orchestrators,
+  // Claude) stay selectable even if global settings.json has modelProvider="gemini".
+  for (const args of [["--settings", AGY_ACCOUNT_SETTINGS_JSON, "models"], ["models"]]) {
+    try {
+      const { stdout } = await execFileAsync(command, args, {
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const discovered = parseAgyModelsOutput(stdout);
+      if (discovered.length > 0) {
+        // Keep the "auto" sentinel first so the UI default stays reachable.
+        return [{ id: DEFAULT_AGY_MODEL, label: "Antigravity default (agy chooses)" }, ...discovered];
+      }
+    } catch {
+      // Fall through to the next discovery attempt.
+    }
+  }
+  return [];
 }
 
 export async function listAgyModels(command = "agy"): Promise<AdapterModel[]> {

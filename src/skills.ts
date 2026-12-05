@@ -337,7 +337,7 @@ export async function syncSkills(
     }
     const target = path.join(root.skillsHome, entry.runtimeName);
     try {
-      const outcome = await ensurePaperclipSkillSymlink(entry.source, target);
+      const outcome = await ensurePaperclipSkillSymlink(entry.source, target, (src, dst) => fs.symlink(path.resolve(src), dst, process.platform === "win32" ? "junction" : "dir"));
       if (outcome === "skipped") {
         const existing = await fs.lstat(target).catch(() => null);
         if (existing && !existing.isSymbolicLink()) {
@@ -364,7 +364,8 @@ export async function syncSkills(
     if (!installedEntry.targetPath || !managedSources.has(installedEntry.targetPath)) continue;
     const entry = availableEntries.find((candidate) => candidate.runtimeName === runtimeName);
     if (entry && desiredSet.has(entry.key)) continue;
-    await fs.unlink(path.join(root.skillsHome, runtimeName)).catch(() => {});
+    const linkToRemove = path.join(root.skillsHome, runtimeName);
+    await fs.unlink(linkToRemove).catch(() => fs.rmdir(linkToRemove)).catch(() => {});
   }
 
   const installed = await readInstalledSkillTargets(root.skillsHome);

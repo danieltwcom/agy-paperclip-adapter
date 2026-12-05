@@ -11,6 +11,14 @@
 
 import path from "node:path";
 
+import {
+  AGY_ACCOUNT_SETTINGS_JSON,
+  AGY_GEMINI_SETTINGS_JSON,
+  hasSettingsArg,
+  type AgyAuthMode,
+  type AgyModelProvider,
+} from "./config-env.js";
+
 export interface BuildAgyArgsInput {
   prompt: string;
   /** Conversation to resume, or null to start fresh. */
@@ -34,7 +42,17 @@ export interface BuildAgyArgsInput {
   agyAgent: string;
   /** Paperclip's run timeout, used to derive agy's own --print-timeout. */
   timeoutSec: number;
+  /** Optional agy auth mode for this invocation ("account" or "gemini"). */
+  authMode?: AgyAuthMode;
+  /** Legacy alias for authMode when callers only specify modelProvider. */
+  modelProvider?: AgyModelProvider;
   extraArgs: string[];
+  /** When true, deliver prompt on stdin as stream-json instead of --print argv. */
+  useStdin?: boolean;
+}
+
+export function buildAgyStdinPayload(prompt: string): string {
+  return `${JSON.stringify({ event: "user", message: { role: "user", content: prompt, text: prompt } })}\n`;
 }
 
 export const AGY_AUTO_MODEL = "auto";
@@ -49,7 +67,8 @@ export const AGY_AUTO_MODEL = "auto";
  * says.
  */
 export function modelHasEffortSuffix(model: string): boolean {
-  return /-(?:low|medium|high)$/i.test(model.trim());
+  const m = model.trim();
+  return /-(?:low|medium|high|xhigh)$/i.test(m) || /^gemini-pro-orchestrator(?:-|$)/i.test(m);
 }
 
 /**
@@ -64,7 +83,9 @@ export function resolveAgyPrintTimeoutSec(timeoutSec: number): number {
 }
 
 export function buildAgyArgs(input: BuildAgyArgsInput): string[] {
-  const args: string[] = ["--output-format", "stream-json"];
+  const args: string[] = input.useStdin
+    ? ["--input-format", "stream-json", "--output-format", "stream-json"]
+    : ["--output-format", "stream-json"];
 
   if (input.conversationId) args.push("--conversation", input.conversationId);
 
@@ -101,21 +122,40 @@ export function buildAgyArgs(input: BuildAgyArgsInput): string[] {
   const printTimeoutSec = resolveAgyPrintTimeoutSec(input.timeoutSec);
   if (printTimeoutSec > 0) args.push("--print-timeout", `${printTimeoutSec}s`);
 
+  const effectiveAuthMode: AgyAuthMode | null =
+    input.authMode ??
+    (input.modelProvider === "gemini"
+      ? "gemini"
+      : input.modelProvider === "account"
+        ? "account"
+        : null);
+  if (!hasSettingsArg(input.extraArgs)) {
+    if (effectiveAuthMode === "gemini") {
+      args.push("--settings", AGY_GEMINI_SETTINGS_JSON);
+    } else if (effectiveAuthMode === "account") {
+      args.push("--settings", AGY_ACCOUNT_SETTINGS_JSON);
+    }
+  }
+
   if (input.extraArgs.length > 0) args.push(...input.extraArgs);
 
-  // --print carries the prompt and must stay last so the redacted log view can
-  // replace exactly the final argument.
-  args.push("--print", input.prompt);
+  if (!input.useStdin) {
+    // --print carries the prompt and must stay last so the redacted log view can
+    // replace exactly the final argument.
+    args.push("--print", input.prompt);
+  }
   return args;
 }
 
 /** Operator-facing notes explaining the non-obvious flags. */
 export function describeAgyArgs(
   input: Pick<BuildAgyArgsInput, "cwd" | "sandbox" | "timeoutSec"> &
-    Partial<Pick<BuildAgyArgsInput, "skillsAddDir">>,
+    Partial<Pick<BuildAgyArgsInput, "skillsAddDir" | "useStdin" | "authMode" | "modelProvider">>,
 ): string[] {
   const notes = [
-    "Prompt is passed to agy via --print for non-interactive execution.",
+    input.useStdin
+      ? "Prompt is delivered to agy over stdin via --input-format stream-json (avoids OS CLI length limits)."
+      : "Prompt is passed to agy via --print for non-interactive execution.",
     "Added --dangerously-skip-permissions so unattended runs never block on a permission prompt.",
     `Added --add-dir ${input.cwd} — agy does not treat its process cwd as the workspace, so this binds the run to the Paperclip workspace.`,
   ];
@@ -136,5 +176,21 @@ export function describeAgyArgs(
       ? "Added --sandbox because the agent config requested agy's own sandbox."
       : "Left agy's sandbox off; Paperclip owns the execution boundary.",
   );
+  const effectiveAuthMode =
+    input.authMode ??
+    (input.modelProvider === "gemini"
+      ? "gemini"
+      : input.modelProvider === "account"
+        ? "account"
+        : null);
+  if (effectiveAuthMode === "gemini") {
+    notes.push(
+      `Added --settings '${AGY_GEMINI_SETTINGS_JSON}' so agy uses the Google AI Studio API via GEMINI_API_KEY.`,
+    );
+  } else if (effectiveAuthMode === "account") {
+    notes.push(
+      `Added --settings '${AGY_ACCOUNT_SETTINGS_JSON}' so agy uses the local Google account plan.`,
+    );
+  }
   return notes;
 }

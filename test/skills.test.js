@@ -62,7 +62,7 @@ test("agent scope honours an explicit skillsRootPath and appends .agents/skills 
     homeDir: "/home/u",
   });
   assert.equal(root.addDir, path.resolve("/srv/agy-skills"));
-  assert.equal(root.skillsHome, path.join("/srv/agy-skills", ".agents", "skills"));
+  assert.equal(root.skillsHome, path.join(path.resolve("/srv/agy-skills"), ".agents", "skills"));
 });
 
 test("global scope targets agy's config skills dir and needs no --add-dir", () => {

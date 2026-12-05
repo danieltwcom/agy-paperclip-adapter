@@ -281,3 +281,135 @@ test("session codec rejects empty or malformed session state", () => {
   assert.equal(sessionCodec.serialize(null), null);
   assert.equal(sessionCodec.getDisplayId(null), null);
 });
+
+test("suppresses --effort for gemini-pro-orchestrator* and -xhigh models", async () => {
+  const { buildAgyArgs } = await import("../dist/args.js");
+  for (const model of ["gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-4-neon-xhigh"]) {
+    const args = buildAgyArgs({ prompt: "hi", conversationId: null, model, effort: "high", cwd: "/tmp/w", skillsAddDir: null, sandbox: false, disableSlashCommands: false, agyAgent: "", timeoutSec: 0, extraArgs: [] });
+    assert.equal(args.includes("--effort"), false, `--effort should be suppressed for ${model}`);
+  }
+});
+
+test("uses stream-json stdin and omits --print when useStdin is true", async () => {
+  const { buildAgyArgs, buildAgyStdinPayload } = await import("../dist/args.js");
+  const args = buildAgyArgs({
+    prompt: "secret long prompt",
+    conversationId: null,
+    model: "gemini-pro-orchestrator-neon",
+    effort: "high",
+    cwd: "/tmp/w",
+    skillsAddDir: null,
+    sandbox: false,
+    disableSlashCommands: false,
+    agyAgent: "",
+    timeoutSec: 0,
+    extraArgs: [],
+    useStdin: true,
+  });
+  assert.equal(args[args.indexOf("--input-format") + 1], "stream-json");
+  assert.equal(args[args.indexOf("--output-format") + 1], "stream-json");
+  assert.equal(args.includes("--print"), false);
+  assert.equal(args.includes("secret long prompt"), false);
+
+  const ndjson = buildAgyStdinPayload("hello");
+  assert.ok(ndjson.endsWith("\n"));
+  const parsed = JSON.parse(ndjson.trim());
+  assert.equal(parsed.event, "user");
+  assert.equal(parsed.message.content, "hello");
+  assert.equal(parsed.message.text, "hello");
+});
+
+test("applyConfiguredEnv parses textarea KEY=VALUE strings, plain objects, and bindings", async () => {
+  const { applyConfiguredEnv } = await import("../dist/config-env.js");
+
+  // 1. WebUI textarea string (previously dropped because buildAdapterEnvConfig wraps values)
+  const fromTextarea = { PAPERCLIP_RUN_ID: "run-1" };
+  applyConfiguredEnv(fromTextarea, {
+    env: "# comment\nGEMINI_API_KEY=AIzaTest123\nFOO=\"bar baz\"\nPAPERCLIP_API_KEY=evil\nPAPERCLIP_RUN_ID=override\n",
+  });
+  assert.equal(fromTextarea.GEMINI_API_KEY, "AIzaTest123");
+  assert.equal(fromTextarea.FOO, "bar baz");
+  assert.equal(fromTextarea.PAPERCLIP_API_KEY, undefined);
+  assert.equal(fromTextarea.PAPERCLIP_RUN_ID, "run-1");
+
+  // 2. Resolved key->string map from Paperclip secrets + plain binding object
+  const fromObject = {};
+  applyConfiguredEnv(fromObject, {
+    env: {
+      GEMINI_API_KEY: "AIzaResolved",
+      PLAIN_BINDING: { type: "plain", value: "ok" },
+      UNRESOLVED_SECRET: { type: "secret_ref", secretId: "11111111-1111-1111-1111-111111111111" },
+    },
+  });
+  assert.equal(fromObject.GEMINI_API_KEY, "AIzaResolved");
+  assert.equal(fromObject.PLAIN_BINDING, "ok");
+  assert.equal(fromObject.UNRESOLVED_SECRET, undefined);
+});
+
+test("parseExtraArgs handles arrays, quoted JSON, multiline strings, and Windows paths", async () => {
+  const { parseExtraArgs } = await import("../dist/config-env.js");
+
+  assert.deepEqual(parseExtraArgs(["--foo", " bar ", ""]), ["--foo", "bar"]);
+  assert.deepEqual(parseExtraArgs(`--settings '{"modelProvider":"gemini"}'`), [
+    "--settings",
+    '{"modelProvider":"gemini"}',
+  ]);
+  assert.deepEqual(parseExtraArgs(`--settings "{\\"modelProvider\\":\\"gemini\\"}"`), [
+    "--settings",
+    '{"modelProvider":"gemini"}',
+  ]);
+  assert.deepEqual(parseExtraArgs("--add-dir C:\\Users\\user\\proj\n--sandbox"), [
+    "--add-dir",
+    "C:\\Users\\user\\proj",
+    "--sandbox",
+  ]);
+});
+
+test("buildAgyArgs emits --settings for gemini provider without duplicating explicit --settings", async () => {
+  const { buildAgyArgs } = await import("../dist/args.js");
+
+  const args = buildAgyArgs({
+    prompt: "hi",
+    conversationId: null,
+    model: "auto",
+    effort: "",
+    cwd: "/tmp/w",
+    skillsAddDir: null,
+    sandbox: false,
+    disableSlashCommands: false,
+    agyAgent: "",
+    timeoutSec: 0,
+    modelProvider: "gemini",
+    extraArgs: [],
+  });
+  assert.equal(args[args.indexOf("--settings") + 1], '{"modelProvider":"gemini"}');
+
+  const customArgs = buildAgyArgs({
+    prompt: "hi",
+    conversationId: null,
+    model: "auto",
+    effort: "",
+    cwd: "/tmp/w",
+    skillsAddDir: null,
+    sandbox: false,
+    disableSlashCommands: false,
+    agyAgent: "",
+    timeoutSec: 0,
+    modelProvider: "gemini",
+    extraArgs: ["--settings", '{"modelProvider":"gemini","verbosity":"low"}'],
+  });
+  assert.equal(customArgs.filter((arg) => arg === "--settings").length, 1);
+  assert.equal(
+    customArgs[customArgs.indexOf("--settings") + 1],
+    '{"modelProvider":"gemini","verbosity":"low"}',
+  );
+});
+
+test("detectAgyAuthRequired recognizes missing GEMINI_API_KEY errors", () => {
+  assert.ok(
+    detectAgyAuthRequired({
+      stderr:
+        'modelProvider is set to "gemini" in settings.json, but the GEMINI_API_KEY environment variable is not set.',
+    }).requiresAuth,
+  );
+});

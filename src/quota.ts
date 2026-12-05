@@ -1,0 +1,428 @@
+/**
+ * Shared Google-account quota introspection and cooldown cache for `agy`.
+ *
+ * `agy --settings '{"modelProvider":""}' usage` reports tab-separated quota
+ * buckets and exact ISO reset timestamps, e.g.:
+ *
+ *   Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-08T13:03:06Z
+ *   Gemini Models\tFive Hour Limit Remaining\tdisabled\t
+ *   Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-06T05:40:02Z
+ *   Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t
+ *
+ * Caching this snapshot both in memory and on disk (`~/.agy-paperclip/quota-state.json`)
+ * lets all Paperclip agents share one quota status without hammering `agy usage`
+ * or repeatedly firing doomed Google-account runs while a weekly/5h limit is at 0%.
+ */
+
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+
+import { AGY_ACCOUNT_SETTINGS_JSON } from "./config-env.js";
+
+const execFileAsync = promisify(execFile);
+
+export type AgyQuotaBucket = "gemini" | "claude_gpt";
+
+export interface AgyQuotaWindow {
+  bucket: AgyQuotaBucket;
+  label: string;
+  remainingPct: number | null;
+  disabled: boolean;
+  resetAt: string | null;
+}
+
+export interface AgyBucketQuotaState {
+  exhausted: boolean;
+  remainingPct: number | null;
+  resetAt: string | null;
+  reason: string | null;
+  checkedAt: number;
+}
+
+export interface AgyQuotaSnapshot {
+  checkedAt: number;
+  buckets: Partial<Record<AgyQuotaBucket, AgyBucketQuotaState>>;
+}
+
+/** How long a non-exhausted quota reading stays cached before re-checking `agy usage`. */
+export const HEALTHY_QUOTA_CACHE_TTL_MS = 2 * 60 * 1000;
+
+/** Fallback cooldown duration when a runtime quota error provides no reset timestamp. */
+export const DEFAULT_REACTIVE_COOLDOWN_MS = 15 * 60 * 1000;
+
+const USAGE_PROBE_TIMEOUT_MS = 15_000;
+const ISO_TIMESTAMP_RE = /\b20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/;
+
+let memorySnapshot: AgyQuotaSnapshot | null = null;
+let inflightUsageProbe: Promise<AgyQuotaSnapshot | null> | null = null;
+
+export function defaultQuotaStatePath(): string {
+  const override = process.env.AGY_QUOTA_STATE_PATH?.trim();
+  if (override && override.length > 0) return override;
+  return path.join(os.homedir(), ".agy-paperclip", "quota-state.json");
+}
+
+/** Map an agy model id to the account quota bucket it draws from. */
+export function classifyQuotaBucket(model: string): AgyQuotaBucket {
+  const normalized = model.trim().toLowerCase();
+  if (
+    normalized.startsWith("claude") ||
+    normalized.startsWith("gpt") ||
+    normalized.startsWith("o1") ||
+    normalized.startsWith("o3")
+  ) {
+    return "claude_gpt";
+  }
+  return "gemini";
+}
+
+export function formatQuotaBucketName(bucket: AgyQuotaBucket): string {
+  return bucket === "claude_gpt" ? "Claude and GPT models" : "Gemini Models";
+}
+
+/**
+ * Parse tab-separated `agy usage` output into structured quota windows.
+ */
+export function parseAgyUsageOutput(stdout: string): AgyQuotaWindow[] {
+  const windows: AgyQuotaWindow[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || !rawLine.includes("\t")) continue;
+    const parts = rawLine.split("\t");
+    const rawBucket = (parts[0] ?? "").trim();
+    const label = (parts[1] ?? "").trim();
+    const rawStatus = (parts[2] ?? "").trim();
+    const rawReset = (parts[3] ?? "").trim();
+    if (!rawBucket || !label || !rawStatus) continue;
+
+    let bucket: AgyQuotaBucket | null = null;
+    if (/claude|gpt/i.test(rawBucket)) {
+      bucket = "claude_gpt";
+    } else if (/gemini/i.test(rawBucket)) {
+      bucket = "gemini";
+    }
+    if (!bucket) continue;
+
+    if (/^disabled$/i.test(rawStatus)) {
+      windows.push({ bucket, label, remainingPct: null, disabled: true, resetAt: null });
+      continue;
+    }
+
+    const pctMatch = rawStatus.match(/(\d+(?:\.\d+)?)\s*%/);
+    const remainingPct = pctMatch ? Number(pctMatch[1]) : null;
+    const resetAt = rawReset.length > 0 && Number.isFinite(Date.parse(rawReset)) ? rawReset : null;
+    windows.push({
+      bucket,
+      label,
+      remainingPct: remainingPct !== null && Number.isFinite(remainingPct) ? remainingPct : null,
+      disabled: false,
+      resetAt,
+    });
+  }
+  return windows;
+}
+
+/**
+ * Collapse parsed windows into a per-bucket quota snapshot.
+ * Disabled windows are ignored; any enabled window at 0% marks the bucket exhausted.
+ */
+export function summarizeQuotaWindows(
+  windows: AgyQuotaWindow[],
+  checkedAt = Date.now(),
+): AgyQuotaSnapshot {
+  const byBucket = new Map<AgyQuotaBucket, AgyQuotaWindow[]>();
+  for (const win of windows) {
+    const list = byBucket.get(win.bucket) ?? [];
+    list.push(win);
+    byBucket.set(win.bucket, list);
+  }
+
+  const buckets: Partial<Record<AgyQuotaBucket, AgyBucketQuotaState>> = {};
+  for (const [bucket, list] of byBucket.entries()) {
+    const enabled = list.filter((w) => !w.disabled && w.remainingPct !== null);
+    if (enabled.length === 0) continue;
+
+    const exhaustedWindows = enabled.filter((w) => (w.remainingPct ?? 1) <= 0);
+    const exhausted = exhaustedWindows.length > 0;
+    const remainingPct = Math.min(...enabled.map((w) => w.remainingPct as number));
+
+    let resetAt: string | null = null;
+    const resetCandidates = (exhausted ? exhaustedWindows : enabled)
+      .map((w) => w.resetAt)
+      .filter((r): r is string => r !== null);
+    if (resetCandidates.length > 0) {
+      resetCandidates.sort((a, b) => Date.parse(a) - Date.parse(b));
+      // When exhausted, wait for the latest exhausted window's reset; otherwise report the soonest reset.
+      resetAt = exhausted ? resetCandidates[resetCandidates.length - 1]! : resetCandidates[0]!;
+    }
+
+    const reason = exhausted
+      ? `${formatQuotaBucketName(bucket)} ${exhaustedWindows[0]!.label} is 0%` +
+        (resetAt ? ` (resets ${resetAt})` : "")
+      : null;
+
+    buckets[bucket] = {
+      exhausted,
+      remainingPct,
+      resetAt,
+      reason,
+      checkedAt,
+    };
+  }
+
+  return { checkedAt, buckets };
+}
+
+/** Extract an ISO-8601 reset timestamp from agy stderr/stdout if one is present. */
+export function extractResetTimestampFromText(...texts: Array<string | null | undefined>): string | null {
+  for (const text of texts) {
+    if (!text) continue;
+    const match = text.match(ISO_TIMESTAMP_RE);
+    if (match && Number.isFinite(Date.parse(match[0]))) {
+      return match[0];
+    }
+  }
+  return null;
+}
+
+/**
+ * Decide whether a cached bucket state is still valid at `now`.
+ *
+ * - Exhausted with a future `resetAt`: valid until `resetAt` arrives.
+ * - Exhausted without a valid future `resetAt`: expires once `resetAt` has
+ *   passed (so we immediately re-probe `agy usage`), or after `reactiveCooldownMs`
+ *   if no `resetAt` was known.
+ * - Healthy (not exhausted): valid for `healthyTtlMs`.
+ */
+export function isBucketStateFresh(
+  state: AgyBucketQuotaState | undefined,
+  now = Date.now(),
+  opts?: { healthyTtlMs?: number; reactiveCooldownMs?: number },
+): boolean {
+  if (!state) return false;
+  const healthyTtlMs = opts?.healthyTtlMs ?? HEALTHY_QUOTA_CACHE_TTL_MS;
+  const reactiveCooldownMs = opts?.reactiveCooldownMs ?? DEFAULT_REACTIVE_COOLDOWN_MS;
+
+  if (state.exhausted) {
+    if (state.resetAt) {
+      const resetMs = Date.parse(state.resetAt);
+      if (Number.isFinite(resetMs)) {
+        return now < resetMs;
+      }
+    }
+    return now - state.checkedAt < reactiveCooldownMs;
+  }
+
+  return now - state.checkedAt < healthyTtlMs;
+}
+
+async function readSnapshotFromDisk(stateFilePath: string): Promise<AgyQuotaSnapshot | null> {
+  try {
+    const raw = await fs.readFile(stateFilePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.checkedAt !== "number" || typeof record.buckets !== "object" || record.buckets === null) {
+      return null;
+    }
+    return parsed as AgyQuotaSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+async function writeSnapshotToDisk(stateFilePath: string, snapshot: AgyQuotaSnapshot): Promise<void> {
+  try {
+    await fs.mkdir(path.dirname(stateFilePath), { recursive: true });
+    const tmpPath = `${stateFilePath}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(snapshot, null, 2), "utf8");
+    await fs.rename(tmpPath, stateFilePath);
+  } catch {
+    // Cache persistence is best-effort; never fail an agent run over disk cache errors.
+  }
+}
+
+function mergeSnapshots(
+  base: AgyQuotaSnapshot | null,
+  incoming: AgyQuotaSnapshot,
+): AgyQuotaSnapshot {
+  const mergedBuckets: Partial<Record<AgyQuotaBucket, AgyBucketQuotaState>> = {
+    ...(base?.buckets ?? {}),
+  };
+  for (const [bucket, state] of Object.entries(incoming.buckets) as Array<
+    [AgyQuotaBucket, AgyBucketQuotaState | undefined]
+  >) {
+    if (!state) continue;
+    const existing = mergedBuckets[bucket];
+    if (!existing || state.checkedAt >= existing.checkedAt) {
+      mergedBuckets[bucket] = state;
+    }
+  }
+  return {
+    checkedAt: Math.max(base?.checkedAt ?? 0, incoming.checkedAt),
+    buckets: mergedBuckets,
+  };
+}
+
+/**
+ * Spawn `agy --settings '{"modelProvider":""}' usage` to inspect the Google
+ * account's live remaining quota, regardless of `~/.gemini/antigravity-cli/settings.json`.
+ */
+export async function probeAccountUsage(opts: {
+  command?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+}): Promise<AgyQuotaSnapshot | null> {
+  const command = opts.command?.trim() || "agy";
+  try {
+    const { stdout } = await execFileAsync(
+      command,
+      ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"],
+      {
+        env: opts.env ?? process.env,
+        timeout: opts.timeoutMs ?? USAGE_PROBE_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      },
+    );
+    const windows = parseAgyUsageOutput(stdout);
+    if (windows.length === 0) return null;
+    return summarizeQuotaWindows(windows, Date.now());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect whether the Google account quota bucket for `bucket` is currently
+ * exhausted, using the shared memory + disk cache and deduplicating concurrent
+ * `agy usage` probes.
+ */
+export async function checkAccountQuotaBucket(opts: {
+  bucket: AgyQuotaBucket;
+  command?: string;
+  env?: NodeJS.ProcessEnv;
+  stateFilePath?: string;
+  now?: number;
+  forceRefresh?: boolean;
+  probeFn?: () => Promise<AgyQuotaSnapshot | null>;
+}): Promise<AgyBucketQuotaState | null> {
+  const now = opts.now ?? Date.now();
+  const stateFilePath = opts.stateFilePath ?? defaultQuotaStatePath();
+  const useDefaultCache = !opts.stateFilePath;
+
+  if (!opts.forceRefresh) {
+    const cachedMem = useDefaultCache ? memorySnapshot?.buckets[opts.bucket] : undefined;
+    if (isBucketStateFresh(cachedMem, now)) {
+      return cachedMem!;
+    }
+    const disk = await readSnapshotFromDisk(stateFilePath);
+    if (disk) {
+      if (useDefaultCache) {
+        memorySnapshot = mergeSnapshots(memorySnapshot, disk);
+      }
+      const cachedDisk = disk.buckets[opts.bucket];
+      if (isBucketStateFresh(cachedDisk, now)) {
+        return cachedDisk!;
+      }
+    }
+  }
+
+  const runProbe = async (): Promise<AgyQuotaSnapshot | null> => {
+    const fresh = opts.probeFn
+      ? await opts.probeFn()
+      : await probeAccountUsage({ command: opts.command, env: opts.env });
+    if (!fresh) return null;
+    const existingDisk = await readSnapshotFromDisk(stateFilePath);
+    const merged = mergeSnapshots(useDefaultCache ? memorySnapshot ?? existingDisk : existingDisk, fresh);
+    if (useDefaultCache) {
+      memorySnapshot = merged;
+    }
+    await writeSnapshotToDisk(stateFilePath, merged);
+    return merged;
+  };
+
+  let snapshot: AgyQuotaSnapshot | null;
+  if (useDefaultCache && !opts.probeFn) {
+    if (!inflightUsageProbe) {
+      inflightUsageProbe = runProbe().finally(() => {
+        inflightUsageProbe = null;
+      });
+    }
+    snapshot = await inflightUsageProbe;
+  } else {
+    snapshot = await runProbe();
+  }
+
+  return snapshot?.buckets[opts.bucket] ?? null;
+}
+
+/**
+ * Record a reactive quota exhaustion observed during a Google-account run.
+ * Refreshes `agy usage` once (best-effort) to capture the authoritative reset
+ * timestamp; falls back to an extracted timestamp or a 15-minute cooldown.
+ */
+export async function recordRuntimeQuotaExhaustion(opts: {
+  bucket: AgyQuotaBucket;
+  command?: string;
+  env?: NodeJS.ProcessEnv;
+  stdout?: string | null;
+  stderr?: string | null;
+  stateFilePath?: string;
+  now?: number;
+  probeFn?: () => Promise<AgyQuotaSnapshot | null>;
+}): Promise<AgyBucketQuotaState> {
+  const now = opts.now ?? Date.now();
+  const stateFilePath = opts.stateFilePath ?? defaultQuotaStatePath();
+  const useDefaultCache = !opts.stateFilePath;
+
+  const probed = opts.probeFn
+    ? await opts.probeFn()
+    : await probeAccountUsage({ command: opts.command, env: opts.env, timeoutMs: 10_000 });
+  const probedBucket = probed?.buckets[opts.bucket];
+
+  let resetAt: string | null = null;
+  if (probedBucket?.exhausted && probedBucket.resetAt) {
+    resetAt = probedBucket.resetAt;
+  } else {
+    resetAt =
+      extractResetTimestampFromText(opts.stderr, opts.stdout) ??
+      new Date(now + DEFAULT_REACTIVE_COOLDOWN_MS).toISOString();
+  }
+
+  const state: AgyBucketQuotaState = {
+    exhausted: true,
+    remainingPct: 0,
+    resetAt,
+    reason:
+      probedBucket?.exhausted && probedBucket.reason
+        ? probedBucket.reason
+        : `${formatQuotaBucketName(opts.bucket)} hit quota limit during run` +
+          (resetAt ? ` (cooldown until ${resetAt})` : ""),
+    checkedAt: now,
+  };
+
+  const existingDisk = await readSnapshotFromDisk(stateFilePath);
+  const base = useDefaultCache ? memorySnapshot ?? existingDisk : existingDisk;
+  const incoming: AgyQuotaSnapshot = {
+    checkedAt: now,
+    buckets: {
+      ...(probed?.buckets ?? {}),
+      [opts.bucket]: state,
+    },
+  };
+  const merged = mergeSnapshots(base, incoming);
+  if (useDefaultCache) {
+    memorySnapshot = merged;
+  }
+  await writeSnapshotToDisk(stateFilePath, merged);
+  return state;
+}
+
+/** Reset in-memory quota cache (used in tests). */
+export function clearMemoryQuotaCache(): void {
+  memorySnapshot = null;
+  inflightUsageProbe = null;
+}
