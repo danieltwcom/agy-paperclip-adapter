@@ -6,7 +6,7 @@
  * `@paperclipai/server/dist/adapters/plugin-loader.js`.
  */
 
-import type { AdapterRuntimeCommandSpec, ServerAdapterModule } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext, AdapterRuntimeCommandSpec, ServerAdapterModule } from "@paperclipai/adapter-utils";
 import { asString } from "@paperclipai/adapter-utils/server-utils";
 
 import { agentConfigurationDoc } from "./agent-configuration-doc.js";
@@ -33,9 +33,13 @@ function getRuntimeCommandSpec(config: Record<string, unknown>): AdapterRuntimeC
  * the package's main entry under exactly this name.
  */
 export function createServerAdapter(): ServerAdapterModule {
+  const reloadToken = Date.now();
   const adapter = {
     type: ADAPTER_TYPE,
-    execute,
+    execute: async (ctx: AdapterExecutionContext) => {
+      const mod = await import(new URL(`./execute.js?v=${reloadToken}`, import.meta.url).href);
+      return mod.execute(ctx);
+    },
     testEnvironment,
     sessionCodec,
     sessionManagement,

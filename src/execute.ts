@@ -386,6 +386,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     built: Awaited<ReturnType<typeof buildAgyPrompt>>,
   ) => {
     const attemptEnv: Record<string, string> = { ...env };
+    if (attemptAuthMode === "account") {
+      // Keep GEMINI_API_KEY out of child process env during Google-account runs
+      // so an active Paperclip secret or host env var cannot be billed while fallback is disabled.
+      if (hostEnv.GEMINI_API_KEY) {
+        attemptEnv.GEMINI_API_KEY = "";
+      } else {
+        delete attemptEnv.GEMINI_API_KEY;
+      }
+    }
     let proxyLease: GeminiProxyLease | null = null;
 
     if (attemptAuthMode === "gemini" && prefs.lowCostMode !== "off") {
