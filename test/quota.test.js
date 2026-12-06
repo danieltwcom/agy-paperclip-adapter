@@ -591,3 +591,106 @@ process.exit(0);
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("execute() strips GEMINI_API_KEY during account runs but keeps it for reactive gemini fallback", async () => {
+  const { execute } = await import("../dist/execute.js");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-exec-strip-key-"));
+  const statePath = path.join(tmpDir, "quota-state.json");
+  const seenPath = path.join(tmpDir, "seen-keys.json");
+  const workspaceDir = path.join(tmpDir, "ws");
+  const prevStateEnv = process.env.AGY_QUOTA_STATE_PATH;
+  const prevKeyEnv = process.env.GEMINI_API_KEY;
+  const prevFallbackEnv = process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+  const prevGlobalCfgEnv = process.env.AGY_GLOBAL_CONFIG_PATH;
+
+  try {
+    process.env.AGY_QUOTA_STATE_PATH = statePath;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+    process.env.AGY_GLOBAL_CONFIG_PATH = path.join(tmpDir, "missing-config.json");
+    clearMemoryQuotaCache();
+
+    const healthySnapshot = summarizeQuotaWindows(
+      parseAgyUsageOutput("Gemini Models\tWeekly Limit Remaining\t50%\t2099-12-08T13:03:06Z\n"),
+      Date.now(),
+    );
+    await fs.writeFile(statePath, JSON.stringify(healthySnapshot, null, 2), "utf8");
+
+    const fakeAgy = await createFakeAgyCommand(
+      tmpDir,
+      `
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const settingsIdx = args.indexOf("--settings");
+const settingsVal = settingsIdx >= 0 ? args[settingsIdx + 1] : "";
+const mode = /gemini/i.test(settingsVal) ? "gemini" : "account";
+const log = fs.existsSync(${JSON.stringify(seenPath)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(seenPath)}, "utf8")) : [];
+log.push({ mode, key: process.env.GEMINI_API_KEY ?? null });
+fs.writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify(log), "utf8");
+if (mode === "account" && process.env.AGY_TEST_TRIGGER_429 === "1") {
+  process.stderr.write("Error: RESOURCE_EXHAUSTED 429 quota will reset at 2099-12-08T13:03:06Z\\n");
+  process.exit(1);
+}
+process.stdout.write(
+  JSON.stringify({ event: "init", conversation_id: "conv-" + mode, init: { tools: [] } }) + "\\n" +
+  JSON.stringify({ event: "result", result: { conversation_id: "conv-" + mode, status: "SUCCESS", response: "OK_" + mode, usage: { input_tokens: 10, output_tokens: 5 } } }) + "\\n"
+);
+process.exit(0);
+`,
+    );
+
+    // Case 1: Fallback disabled, Paperclip Secret env binds GEMINI_API_KEY -> stripped on account run
+    const resDisabled = await execute({
+      runId: "run-strip-disabled",
+      agent: { id: "agent-dev", companyId: "co-1", name: "Dev" },
+      runtime: { sessionId: null, sessionParams: null },
+      config: {
+        command: fakeAgy,
+        model: "gemini-4-carbon-high",
+        fallbackToGeminiApiKey: "disabled",
+        cwd: workspaceDir,
+        env: { GEMINI_API_KEY: "AIza-secret-from-paperclip" },
+      },
+      context: {},
+      onLog: async () => {},
+    });
+    assert.equal(resDisabled.exitCode, 0);
+    let log = JSON.parse(await fs.readFile(seenPath, "utf8"));
+    assert.deepEqual(log, [{ mode: "account", key: null }]);
+
+    // Case 2: Fallback enabled + 429 on account attempt -> stripped on account attempt, restored on gemini fallback
+    await fs.writeFile(seenPath, "[]", "utf8");
+    const resFallback = await execute({
+      runId: "run-strip-fallback",
+      agent: { id: "agent-dev", companyId: "co-1", name: "Dev" },
+      runtime: { sessionId: null, sessionParams: null },
+      config: {
+        command: fakeAgy,
+        model: "gemini-4-carbon-high",
+        fallbackToGeminiApiKey: "enabled",
+        cwd: workspaceDir,
+        env: { GEMINI_API_KEY: "AIza-secret-from-paperclip", AGY_TEST_TRIGGER_429: "1" },
+      },
+      context: {},
+      onLog: async () => {},
+    });
+    assert.equal(resFallback.exitCode, 0);
+    assert.equal(resFallback.billingType, "api");
+    log = JSON.parse(await fs.readFile(seenPath, "utf8"));
+    assert.deepEqual(log, [
+      { mode: "account", key: null },
+      { mode: "gemini", key: "AIza-secret-from-paperclip" },
+    ]);
+  } finally {
+    if (prevStateEnv === undefined) delete process.env.AGY_QUOTA_STATE_PATH;
+    else process.env.AGY_QUOTA_STATE_PATH = prevStateEnv;
+    if (prevKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKeyEnv;
+    if (prevFallbackEnv === undefined) delete process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
+    else process.env.AGY_FALLBACK_TO_GEMINI_API_KEY = prevFallbackEnv;
+    if (prevGlobalCfgEnv === undefined) delete process.env.AGY_GLOBAL_CONFIG_PATH;
+    else process.env.AGY_GLOBAL_CONFIG_PATH = prevGlobalCfgEnv;
+    clearMemoryQuotaCache();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
