@@ -15,13 +15,17 @@ import {
 import {
   normalizeAuthMode,
   normalizeLowCostMode,
+  normalizeSwarmMode,
+  normalizeSwarmWorkspace,
   resolveEffectiveGlobalSettings,
   type AgyAuthMode,
   type AgyGlobalConfigFile,
   type AgyLowCostMode,
+  type AgySwarmMode,
+  type AgySwarmWorkspace,
 } from "./global-config.js";
 
-export type { AgyAuthMode, AgyLowCostMode } from "./global-config.js";
+export type { AgyAuthMode, AgyLowCostMode, AgySwarmMode, AgySwarmWorkspace } from "./global-config.js";
 
 /**
  * Raw per-agent value stored in `config.modelProvider`:
@@ -44,6 +48,10 @@ export interface AgyResolvedAgentPreferences {
   batchTurnTimeoutSec: number;
   batchCoalesceMs: number;
   flexMaxRetries: number;
+  swarmMode: AgySwarmMode;
+  swarmWorkerModel: string;
+  swarmMaxWorkers: number | null;
+  swarmWorkspace: AgySwarmWorkspace;
 }
 
 /**
@@ -110,6 +118,26 @@ export function resolveEffectiveAgentPreferences(
       ? config.batchTurnTimeoutSec
       : null;
 
+  const perAgentSwarmMode = normalizeSwarmMode(config.swarmMode);
+  const swarmMode: AgySwarmMode = perAgentSwarmMode ?? globalSettings.swarmMode;
+
+  const perAgentWorkerModel = asString(config.swarmWorkerModel, "").trim();
+  const swarmWorkerModel = perAgentWorkerModel || globalSettings.swarmWorkerModel;
+
+  let perAgentMaxWorkers: number | null = null;
+  const rawMaxWorkers = config.swarmMaxWorkers;
+  if (typeof rawMaxWorkers === "number" && Number.isInteger(rawMaxWorkers) && rawMaxWorkers > 0) {
+    perAgentMaxWorkers = rawMaxWorkers;
+  } else if (typeof rawMaxWorkers === "string" && rawMaxWorkers.trim().length > 0) {
+    const n = Number(rawMaxWorkers.trim());
+    if (Number.isInteger(n) && n > 0) perAgentMaxWorkers = n;
+  }
+  const swarmMaxWorkers = perAgentMaxWorkers ?? globalSettings.swarmMaxWorkers;
+
+  const perAgentSwarmWorkspace = normalizeSwarmWorkspace(config.swarmWorkspace);
+  const swarmWorkspace: AgySwarmWorkspace =
+    perAgentSwarmWorkspace !== null ? perAgentSwarmWorkspace : globalSettings.swarmWorkspace;
+
   return {
     authMethod,
     fallbackToGeminiApiKey,
@@ -118,6 +146,10 @@ export function resolveEffectiveAgentPreferences(
     batchTurnTimeoutSec: perAgentBatchTimeout ?? globalSettings.batchTurnTimeoutSec,
     batchCoalesceMs: globalSettings.batchCoalesceMs,
     flexMaxRetries: globalSettings.flexMaxRetries,
+    swarmMode,
+    swarmWorkerModel,
+    swarmMaxWorkers,
+    swarmWorkspace,
   };
 }
 

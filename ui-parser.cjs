@@ -38,8 +38,34 @@ function toolUseId(conversationId, stepIndex) {
  * key names per tool (TargetFile, AbsolutePath, Command, …), so prefer the
  * recognizable ones and fall back to the first string value.
  */
-function summarizeParameters(parameters) {
+function summarizeSwarmTool(name, parameters) {
   if (!parameters) return "";
+  if (name === "swarm") {
+    var action = asTrimmed(parameters.action);
+    var parts = [];
+    if (action) parts.push(action);
+    var memberName = asTrimmed(parameters.name);
+    var title = asTrimmed(parameters.title);
+    var model = asTrimmed(parameters.model);
+    if (memberName) parts.push(memberName);
+    else if (title) parts.push(title);
+    if (model) parts.push("(" + model + ")");
+    return parts.join(" ");
+  }
+  if (name === "read_board") {
+    return typeof parameters.since === "number" ? "since " + parameters.since : "";
+  }
+  if (name === "post_message") {
+    var text = asTrimmed(parameters.text) || asTrimmed(parameters.message);
+    return text.length > 80 ? text.slice(0, 77) + "..." : text;
+  }
+  return "";
+}
+
+function summarizeParameters(parameters, toolName) {
+  if (!parameters) return "";
+  var swarmDetail = summarizeSwarmTool(toolName, parameters);
+  if (swarmDetail) return swarmDetail;
   var preferred = [
     "TargetFile",
     "AbsolutePath",
@@ -111,7 +137,7 @@ function parseStepUpdateEvent(event, ts) {
     if (state === "DONE") {
       var output = asTrimmed(toolInfo.output);
       var hasError = toolInfo.error !== undefined && toolInfo.error !== null;
-      var detail = summarizeParameters(parameters);
+      var detail = summarizeParameters(parameters, name);
       var content = output || (detail ? name + " " + detail : name + " completed");
       return [
         {
@@ -134,6 +160,23 @@ function parseStepUpdateEvent(event, ts) {
         toolUseId: id,
       },
     ];
+  }
+
+  var subagentInfo = asRecord(step.subagent_info);
+  if (subagentInfo && Array.isArray(subagentInfo.subagents) && subagentInfo.subagents.length > 0) {
+    var subEntries = [];
+    for (var s = 0; s < subagentInfo.subagents.length; s += 1) {
+      var sub = asRecord(subagentInfo.subagents[s]);
+      if (!sub) continue;
+      var role = asTrimmed(sub.role) || asTrimmed(sub.type_name) || "worker";
+      var convId = asTrimmed(sub.conversation_id);
+      subEntries.push({
+        kind: "system",
+        ts: ts,
+        text: "subagent: " + role + (convId ? " (" + convId + ")" : ""),
+      });
+    }
+    if (subEntries.length > 0) return subEntries;
   }
 
   if (stepType === "user_input") {

@@ -103,6 +103,121 @@ test("surfaces an unknown event type rather than silently dropping it", () => {
   assert.equal(entries[0].kind, "stdout");
 });
 
+test("formats Swarm tool calls, results, board tools, and subagent updates", () => {
+  const titleCall = JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "conv-sw",
+      step_index: 2,
+      step_type: "tool",
+      state: "ACTIVE",
+      tool_name: "swarm",
+      tool_info: {
+        name: "swarm",
+        parameters: { action: "title", title: "Shader Pipeline" },
+      },
+    },
+  });
+  assert.deepEqual(parseStdoutLine(titleCall, TS), [
+    {
+      kind: "tool_call",
+      ts: TS,
+      name: "swarm",
+      input: { action: "title", title: "Shader Pipeline" },
+      toolUseId: "conv-sw:2",
+    },
+  ]);
+
+  const addCallDone = JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "conv-sw",
+      step_index: 3,
+      step_type: "tool",
+      state: "DONE",
+      tool_name: "swarm",
+      tool_info: {
+        name: "swarm",
+        parameters: { action: "add", name: "art-1", model: "gemini-4-hydrogen-low" },
+      },
+    },
+  });
+  assert.deepEqual(parseStdoutLine(addCallDone, TS), [
+    {
+      kind: "tool_result",
+      ts: TS,
+      toolUseId: "conv-sw:3",
+      toolName: "swarm",
+      content: "swarm add art-1 (gemini-4-hydrogen-low)",
+      isError: false,
+    },
+  ]);
+
+  const killDone = JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "conv-sw",
+      step_index: 4,
+      step_type: "tool",
+      state: "DONE",
+      tool_name: "swarm",
+      tool_info: {
+        name: "swarm",
+        parameters: { action: "kill", name: "art-1" },
+      },
+    },
+  });
+  assert.equal(parseStdoutLine(killDone, TS)[0].content, "swarm kill art-1");
+
+  const readBoardDone = JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "conv-sw",
+      step_index: 5,
+      step_type: "tool",
+      state: "DONE",
+      tool_name: "read_board",
+      tool_info: {
+        name: "read_board",
+        parameters: { since: 2 },
+      },
+    },
+  });
+  assert.equal(parseStdoutLine(readBoardDone, TS)[0].content, "read_board since 2");
+
+  const postMsgDone = JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "conv-sw",
+      step_index: 6,
+      step_type: "tool",
+      state: "DONE",
+      tool_name: "post_message",
+      tool_info: {
+        name: "post_message",
+        parameters: { text: "Ready for QA verification" },
+      },
+    },
+  });
+  assert.equal(parseStdoutLine(postMsgDone, TS)[0].content, "post_message Ready for QA verification");
+
+  const subagentStep = JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "conv-sw",
+      step_index: 7,
+      step_type: "subagent",
+      state: "ACTIVE",
+      subagent_info: {
+        subagents: [{ role: "Shader Reviewer", conversation_id: "conv-sub-1" }],
+      },
+    },
+  });
+  assert.deepEqual(parseStdoutLine(subagentStep, TS), [
+    { kind: "system", ts: TS, text: "subagent: Shader Reviewer (conv-sub-1)" },
+  ]);
+});
+
 test("is self-contained: evaluates with no require, module scope only", () => {
   // The host evaluates this file's source inside a locked-down worker with no
   // module loader, so it must not reference require, import, or any Node global.

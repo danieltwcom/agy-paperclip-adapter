@@ -333,6 +333,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const storedConversationId = asString(runtimeSessionParams.conversationId, "");
   const storedCwd = asString(runtimeSessionParams.cwd, "");
   const storedAuthMode = asString(runtimeSessionParams.authMode, "");
+  const storedSwarmActive = asString(runtimeSessionParams.swarmActive, "") === "true";
   const storedRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
 
   const effectiveStoredAuthMode: AgyAuthMode | "" =
@@ -377,6 +378,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     runId,
     conversationId,
     onLog,
+    swarm: {
+      mode: prefs.swarmMode,
+      workerModel: prefs.swarmWorkerModel,
+      maxWorkers: prefs.swarmMaxWorkers,
+      workspace: prefs.swarmWorkspace,
+      alreadyInSwarm: Boolean(conversationId && storedSwarmActive),
+    },
   });
 
   const runAttempt = async (
@@ -441,6 +449,26 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
 
     try {
+      const effectiveDisableSlashCommands =
+        built.swarmActivated && built.swarmTriggerReason !== "resumed"
+          ? false
+          : disableSlashCommands;
+
+      if (built.swarmActivated) {
+        const details: string[] = [`trigger=${built.swarmTriggerReason}`];
+        if (prefs.swarmWorkerModel) details.push(`workerModel=${prefs.swarmWorkerModel}`);
+        if (prefs.swarmMaxWorkers !== null) details.push(`maxWorkers=${prefs.swarmMaxWorkers}`);
+        if (prefs.swarmWorkspace) details.push(`workspace=${prefs.swarmWorkspace}`);
+        await onLog("stdout", `[paperclip] Swarm active (${details.join(", ")}).\n`);
+      }
+
+      if (disableSlashCommands && !effectiveDisableSlashCommands) {
+        await onLog(
+          "stdout",
+          "[paperclip] Suppressing --disable-slash-commands for this turn so agy expands /swarm.\n",
+        );
+      }
+
       const commandNotes = [
         ...describeAgyArgs({
           cwd: effectiveExecutionCwd,
@@ -450,6 +478,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           useStdin: true,
           authMode: attemptAuthMode,
         }),
+        ...(disableSlashCommands && !effectiveDisableSlashCommands
+          ? ["Suppressed --disable-slash-commands for this turn so agy expands /swarm."]
+          : []),
         ...(proxyLease
           ? [
               `Routed Gemini API calls through local low-cost proxy (${prefs.lowCostMode}, strictly 50% off).`,
@@ -469,7 +500,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         cwd: effectiveExecutionCwd,
         skillsAddDir,
         sandbox,
-        disableSlashCommands,
+        disableSlashCommands: effectiveDisableSlashCommands,
         agyAgent,
         timeoutSec,
         authMode: attemptAuthMode,
@@ -510,6 +541,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         authMode: attemptAuthMode,
         model: attemptModel,
         proxyStats: statsSnapshot,
+        swarmActivated: built.swarmActivated,
       };
     } finally {
       if (proxyLease) {
@@ -547,11 +579,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
     const resolvedConversationId =
       parsed.conversationId ?? (isRetry ? null : conversationId || null);
+    const isSwarmSession =
+      attempt.swarmActivated ||
+      Boolean(parsed.swarm?.active) ||
+      (!isRetry && canResume && storedSwarmActive);
     const sessionParams = resolvedConversationId
       ? {
           conversationId: resolvedConversationId,
           cwd: effectiveExecutionCwd,
           authMode: attempt.authMode,
+          ...(isSwarmSession ? { swarmActive: "true" } : {}),
           ...(workspaceId ? { workspaceId } : {}),
           ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
@@ -659,6 +696,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         runId,
         conversationId: null,
         onLog,
+        swarm: {
+          mode: prefs.swarmMode,
+          workerModel: prefs.swarmWorkerModel,
+          maxWorkers: prefs.swarmMaxWorkers,
+          workspace: prefs.swarmWorkspace,
+          alreadyInSwarm: false,
+        },
       });
     }
     return freshBuiltCache;
@@ -742,6 +786,7 @@ function buildResultJson(
       ...(parsed.tools.length > 0
         ? { tool_invocations: parsed.tools.map((tool) => tool.name) }
         : {}),
+      ...(parsed.swarm ? { swarm: parsed.swarm } : {}),
       ...(parsed.malformedLines > 0 ? { malformed_stream_lines: parsed.malformedLines } : {}),
     };
   }
@@ -749,6 +794,7 @@ function buildResultJson(
     conversationContinuation: "continue_conversation_v1",
     stdout,
     stderr,
+    ...(parsed.swarm ? { swarm: parsed.swarm } : {}),
     ...(parsed.malformedLines > 0 ? { malformed_stream_lines: parsed.malformedLines } : {}),
   };
 }

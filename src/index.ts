@@ -6,7 +6,12 @@
  * `@paperclipai/server/dist/adapters/plugin-loader.js`.
  */
 
-import type { AdapterExecutionContext, AdapterRuntimeCommandSpec, ServerAdapterModule } from "@paperclipai/adapter-utils";
+import type {
+  AdapterEnvironmentTestContext,
+  AdapterExecutionContext,
+  AdapterRuntimeCommandSpec,
+  ServerAdapterModule,
+} from "@paperclipai/adapter-utils";
 import { asString } from "@paperclipai/adapter-utils/server-utils";
 
 import { agentConfigurationDoc } from "./agent-configuration-doc.js";
@@ -40,7 +45,12 @@ export function createServerAdapter(): ServerAdapterModule {
       const mod = await import(new URL(`./execute.js?v=${reloadToken}`, import.meta.url).href);
       return mod.execute(ctx);
     },
-    testEnvironment,
+    testEnvironment: async (ctx: AdapterEnvironmentTestContext) => {
+      const mod = await import(
+        new URL(`./test-environment.js?v=${reloadToken}`, import.meta.url).href
+      );
+      return mod.testEnvironment(ctx);
+    },
     sessionCodec,
     sessionManagement,
     models,
@@ -48,7 +58,12 @@ export function createServerAdapter(): ServerAdapterModule {
     refreshModels: () => refreshAgyModels(),
     getQuotaWindows: () => getAgyQuotaWindows(),
     modelProfiles,
-    getConfigSchema,
+    getConfigSchema: async () => {
+      const mod = await import(
+        new URL(`./config-schema.js?v=${reloadToken}`, import.meta.url).href
+      );
+      return mod.getConfigSchema();
+    },
     getRuntimeCommandSpec,
     agentConfigurationDoc,
     listSkills,
@@ -97,8 +112,12 @@ export {
   defaultGlobalConfigPath,
   formatAuthModeLabel,
   formatLowCostModeLabel,
+  formatSwarmModeLabel,
+  formatSwarmWorkspaceLabel,
   normalizeAuthMode,
   normalizeLowCostMode,
+  normalizeSwarmMode,
+  normalizeSwarmWorkspace,
   readGlobalConfigFile,
   resolveEffectiveGlobalSettings,
 } from "./global-config.js";
@@ -107,6 +126,8 @@ export type {
   AgyEffectiveGlobalSettings,
   AgyGlobalConfigFile,
   AgyLowCostMode,
+  AgySwarmMode,
+  AgySwarmWorkspace,
 } from "./global-config.js";
 export {
   AGY_ACCOUNT_SETTINGS_JSON,
@@ -172,4 +193,20 @@ export {
   isAgySessionUnrecoverableError,
   describeAgyFailure,
 } from "./parse.js";
-export type { AgyParsedStream, AgyToolInvocation } from "./parse.js";
+export type {
+  AgyParsedStream,
+  AgySwarmMemberSummary,
+  AgySwarmSummary,
+  AgyToolInvocation,
+} from "./parse.js";
+export {
+  buildAgyPrompt,
+  detectSwarmTrigger,
+  renderSwarmGuidanceNote,
+} from "./prompt.js";
+export type {
+  AgySwarmPromptConfig,
+  AgySwarmTriggerReason,
+  BuildPromptInput,
+  BuiltPrompt,
+} from "./prompt.js";

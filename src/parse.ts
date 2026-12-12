@@ -27,6 +27,25 @@ export interface AgyToolInvocation {
   isError: boolean;
 }
 
+/** A swarm worker added, updated, or retired during the run. */
+export interface AgySwarmMemberSummary {
+  name: string;
+  model?: string;
+  workspace?: string;
+  conversationId?: string;
+  status: "added" | "killed";
+}
+
+/** Aggregated telemetry for an Antigravity Swarm invocation inside a run. */
+export interface AgySwarmSummary {
+  active: boolean;
+  title: string | null;
+  members: AgySwarmMemberSummary[];
+  boardReads: number;
+  boardPosts: number;
+  swarmToolCalls: number;
+}
+
 export interface AgyParsedStream {
   /** agy's conversation id — the resume handle, passed back via --conversation. */
   conversationId: string | null;
@@ -51,6 +70,8 @@ export interface AgyParsedStream {
   assistantText: string;
   /** Lines that were not parseable JSON objects. A non-zero count is a protocol drift signal. */
   malformedLines: number;
+  /** Non-null when the run invoked agy swarm / board coordination tools. */
+  swarm: AgySwarmSummary | null;
 }
 
 const AGY_SUCCESS_STATUS = "SUCCESS";
@@ -110,6 +131,95 @@ function firstLine(text: string): string | null {
   return line ?? null;
 }
 
+function parseJsonObjectSafe(text: string | null): Record<string, unknown> | null {
+  if (!text) return null;
+  try {
+    return asRecord(JSON.parse(text));
+  } catch {
+    return null;
+  }
+}
+
+function summarizeSwarmTools(tools: AgyToolInvocation[]): AgySwarmSummary | null {
+  let swarmToolCalls = 0;
+  let boardReads = 0;
+  let boardPosts = 0;
+  let swarmWaitCalls = 0;
+  let title: string | null = null;
+  const membersByName = new Map<string, AgySwarmMemberSummary>();
+
+  for (const tool of tools) {
+    if (tool.name === "swarm") {
+      swarmToolCalls += 1;
+      const params = tool.parameters ?? {};
+      const out = parseJsonObjectSafe(tool.output);
+      const action = asTrimmedString(params.action);
+      if (action === "title") {
+        title = asTrimmedString(out?.title) ?? asTrimmedString(params.title) ?? title;
+      } else if (action === "add") {
+        const name = asTrimmedString(out?.name) ?? asTrimmedString(params.name);
+        if (name) {
+          const existing = membersByName.get(name);
+          const model = asTrimmedString(out?.model) ?? asTrimmedString(params.model) ?? existing?.model;
+          const workspace = asTrimmedString(params.workspace) ?? existing?.workspace;
+          const conversationId = asTrimmedString(out?.conversation_id) ?? existing?.conversationId;
+          membersByName.set(name, {
+            name,
+            ...(model ? { model } : {}),
+            ...(workspace ? { workspace } : {}),
+            ...(conversationId ? { conversationId } : {}),
+            status: "added",
+          });
+        }
+      } else if (action === "model") {
+        const name = asTrimmedString(out?.name) ?? asTrimmedString(params.name);
+        const model = asTrimmedString(out?.model) ?? asTrimmedString(params.model);
+        if (name && model) {
+          const existing = membersByName.get(name);
+          membersByName.set(name, {
+            ...(existing ?? { name, status: "added" }),
+            model,
+          });
+        }
+      } else if (action === "kill") {
+        const name = asTrimmedString(out?.name) ?? asTrimmedString(params.name);
+        if (name) {
+          const existing = membersByName.get(name);
+          membersByName.set(name, {
+            ...(existing ?? { name }),
+            status: "killed",
+          });
+        }
+      }
+      continue;
+    }
+    if (tool.name === "read_board") {
+      boardReads += 1;
+      continue;
+    }
+    if (tool.name === "post_message") {
+      boardPosts += 1;
+      continue;
+    }
+    if (tool.name === "swarm_wait") {
+      swarmWaitCalls += 1;
+    }
+  }
+
+  if (swarmToolCalls === 0 && boardReads === 0 && boardPosts === 0 && swarmWaitCalls === 0) {
+    return null;
+  }
+
+  return {
+    active: true,
+    title,
+    members: [...membersByName.values()],
+    boardReads,
+    boardPosts,
+    swarmToolCalls,
+  };
+}
+
 export function parseAgyJsonl(stdout: string): AgyParsedStream {
   const parsed: AgyParsedStream = {
     conversationId: null,
@@ -127,12 +237,14 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
     permissionMode: null,
     assistantText: "",
     malformedLines: 0,
+    swarm: null,
   };
 
   // Tools are reported twice (ACTIVE then DONE) keyed by step_index, so
   // in-progress calls can be upgraded in place instead of duplicated.
   const toolsByStep = new Map<number, AgyToolInvocation>();
   let lastStepUsage: { usage: UsageSummary; thinkingTokens: number | null } | null = null;
+  let lastResponseStepIndex: number | null = null;
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -180,8 +292,22 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
 
       if (stepType === "agent_response") {
         // text_delta is a true incremental chunk: concatenating every delta in
-        // order reconstructs the assistant message.
-        if (typeof step.text_delta === "string") parsed.assistantText += step.text_delta;
+        // order reconstructs the assistant message. When Swarm wakes across
+        // separate response steps, insert a newline boundary between turns.
+        if (typeof step.text_delta === "string" && step.text_delta.length > 0) {
+          const stepIndex = asFiniteNumber(step.step_index);
+          if (
+            stepIndex !== null &&
+            lastResponseStepIndex !== null &&
+            stepIndex !== lastResponseStepIndex &&
+            parsed.assistantText.length > 0 &&
+            !parsed.assistantText.endsWith("\n")
+          ) {
+            parsed.assistantText += "\n";
+          }
+          parsed.assistantText += step.text_delta;
+          if (stepIndex !== null) lastResponseStepIndex = stepIndex;
+        }
         continue;
       }
 
@@ -240,6 +366,7 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
   }
 
   parsed.tools = [...toolsByStep.values()].sort((a, b) => a.stepIndex - b.stepIndex);
+  parsed.swarm = summarizeSwarmTools(parsed.tools);
 
   // Fall back to the last step's usage when the run died before emitting a
   // result event, so a crashed run still bills the tokens it consumed.
