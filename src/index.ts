@@ -18,14 +18,21 @@ import { agentConfigurationDoc } from "./agent-configuration-doc.js";
 import { getConfigSchema } from "./config-schema.js";
 import { ADAPTER_LABEL, ADAPTER_TYPE } from "./constants.js";
 import { execute } from "./execute.js";
-import { DEFAULT_AGY_MODEL, listAgyModels, modelProfiles, models, refreshAgyModels } from "./models.js";
+import {
+  DEFAULT_AGY_MODEL,
+  defaultAgyCommand,
+  listAgyModels,
+  modelProfiles,
+  models,
+  refreshAgyModels,
+} from "./models.js";
 import { getAgyQuotaWindows } from "./quota.js";
 import { sessionCodec, sessionManagement } from "./session.js";
 import { listSkills, syncSkills } from "./skills.js";
 import { testEnvironment } from "./test-environment.js";
 
 function getRuntimeCommandSpec(config: Record<string, unknown>): AdapterRuntimeCommandSpec {
-  const command = asString(config.command, "agy") || "agy";
+  const command = asString(config.command, "").trim() || defaultAgyCommand();
   return {
     command,
     detectCommand: command,
@@ -38,6 +45,13 @@ function getRuntimeCommandSpec(config: Record<string, unknown>): AdapterRuntimeC
  * the package's main entry under exactly this name.
  */
 export function createServerAdapter(): ServerAdapterModule {
+  // Partial hot reload. Each createServerAdapter() call (Paperclip does this
+  // when it reloads the adapter) gets a new token, so the three *entry*
+  // modules below (execute.js, test-environment.js, config-schema.js) are
+  // re-imported fresh. ESM has no way to evict their dependencies (args.js,
+  // parse.js, gemini-proxy.js, ...) from the module cache, so edits to those
+  // still need a Paperclip restart. That is also what keeps shared state such
+  // as the batch coalescer and the quota cache single per process.
   const reloadToken = Date.now();
   const adapter = {
     type: ADAPTER_TYPE,
@@ -89,6 +103,7 @@ export {
   describeRunSkillSync,
   resolveAgySkillRoot,
   sanitizeAgentIdSegment,
+  normalizeSkillLinkPath,
   AGY_WORKSPACE_SKILL_SUBPATH,
   SKILL_SYNC_LOG_PREFIX,
 } from "./skills.js";
@@ -119,6 +134,7 @@ export {
   normalizeSwarmMode,
   normalizeSwarmWorkspace,
   readGlobalConfigFile,
+  readGlobalConfigFileDiagnostics,
   resolveEffectiveGlobalSettings,
 } from "./global-config.js";
 export type {
@@ -137,6 +153,7 @@ export {
   isAccountOnlyModel,
   isApiFallbackDisabled,
   parseExtraArgs,
+  parseExtraArgsWithWarnings,
   resolveAgyModelProvider,
   resolveApiFallbackModel,
   resolveEffectiveAgentPreferences,
@@ -146,6 +163,7 @@ export type { AgyModelProvider, AgyResolvedAgentPreferences } from "./config-env
 export {
   extractBatchInlinedResponses,
   startGeminiLowCostProxy,
+  sweepOrphanedBatchJobs,
 } from "./gemini-proxy.js";
 export type {
   GeminiProxyLease,
@@ -155,6 +173,7 @@ export type {
 } from "./gemini-proxy.js";
 export {
   clearModelCatalogCache,
+  defaultAgyCommand,
   discoverAgyModelCatalog,
   fetchGeminiApiModelsMetadata,
   inferModelProvider,
@@ -172,6 +191,7 @@ export {
   clearMemoryQuotaCache,
   extractResetTimestampFromText,
   getAgyQuotaWindows,
+  MAX_SCRAPED_RESET_MS,
   isBucketStateFresh,
   parseAgyUsageOutput,
   probeAccountUsage,
@@ -185,6 +205,20 @@ export type {
   AgyQuotaWindow,
 } from "./quota.js";
 export {
+  clearAgyProbeFailures,
+  escapeCmdArgument,
+  execAgyFile,
+  getLastAgyProbeFailure,
+} from "./exec.js";
+export {
+  addUsage,
+  describeAttemptFailure,
+  firstNonEmptyLine,
+  resolveReportedServiceTier,
+} from "./result.js";
+export type { PreviousAttemptSummary } from "./result.js";
+export {
+  extractAgyDiagnosticText,
   parseAgyJsonl,
   isAgySuccessResult,
   detectAgyAuthRequired,
@@ -202,6 +236,8 @@ export type {
 export {
   buildAgyPrompt,
   detectSwarmTrigger,
+  hashInstructions,
+  renderApiAccessNote,
   renderSwarmGuidanceNote,
 } from "./prompt.js";
 export type {

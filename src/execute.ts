@@ -26,8 +26,6 @@ import {
   buildPaperclipEnv,
   ensureAbsoluteDirectory,
   parseObject,
-  readPaperclipIssueWorkModeFromContext,
-  stringifyPaperclipWakePayload,
 } from "@paperclipai/adapter-utils/server-utils";
 import type {
   AdapterExecutionContext,
@@ -41,12 +39,11 @@ import { getAgyCliCapabilities, stripEffortSuffix } from "./cli-capabilities.js"
 import {
   applyConfiguredEnv,
   hasSettingsArg,
-  parseExtraArgs,
+  parseExtraArgsWithWarnings,
   resolveApiFallbackModel,
   resolveEffectiveAgentPreferences,
   resolveGeminiApiKey,
   type AgyAuthMode,
-  type AgyLowCostMode,
 } from "./config-env.js";
 import { ADAPTER_TYPE } from "./constants.js";
 import {
@@ -56,6 +53,7 @@ import {
 } from "./gemini-proxy.js";
 import {
   DEFAULT_AGY_MODEL,
+  defaultAgyCommand,
   discoverAgyModelCatalog,
   inferModelProvider,
   pickLiveGeminiApiEquivalent,
@@ -71,6 +69,14 @@ import {
 } from "./parse.js";
 import { buildAgyPrompt } from "./prompt.js";
 import {
+  addUsage,
+  applyWakeEnv,
+  buildResultJson,
+  describeAttemptFailure,
+  resolveReportedServiceTier,
+  type PreviousAttemptSummary,
+} from "./result.js";
+import {
   checkAccountQuotaBucket,
   classifyQuotaBucket,
   recordRuntimeQuotaExhaustion,
@@ -81,72 +87,6 @@ import { describeRunSkillSync, resolveAgySkillRoot, syncSkillsForRun } from "./s
 const DEFAULT_TIMEOUT_SEC = 3600;
 const DEFAULT_GRACE_SEC = 15;
 
-function firstNonEmptyLine(text: string): string {
-  return (
-    text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find(Boolean) ?? ""
-  );
-}
-
-/**
- * Copy the wake/issue identifiers from the run context into the child env so a
- * shell inside agy can call the Paperclip API for the right issue.
- */
-function applyWakeEnv(env: Record<string, string>, context: Record<string, unknown>): void {
-  const readTrimmed = (...keys: string[]): string | null => {
-    for (const key of keys) {
-      const value = context[key];
-      if (typeof value === "string" && value.trim().length > 0) return value.trim();
-    }
-    return null;
-  };
-
-  const taskId = readTrimmed("taskId", "issueId");
-  if (taskId) env.PAPERCLIP_TASK_ID = taskId;
-
-  const issueWorkMode = readPaperclipIssueWorkModeFromContext(context);
-  if (issueWorkMode) env.PAPERCLIP_ISSUE_WORK_MODE = issueWorkMode;
-
-  const wakeReason = readTrimmed("wakeReason");
-  if (wakeReason) env.PAPERCLIP_WAKE_REASON = wakeReason;
-
-  const wakeCommentId = readTrimmed("wakeCommentId", "commentId");
-  if (wakeCommentId) env.PAPERCLIP_WAKE_COMMENT_ID = wakeCommentId;
-
-  const approvalId = readTrimmed("approvalId");
-  if (approvalId) env.PAPERCLIP_APPROVAL_ID = approvalId;
-
-  const approvalStatus = readTrimmed("approvalStatus");
-  if (approvalStatus) env.PAPERCLIP_APPROVAL_STATUS = approvalStatus;
-
-  const linkedIssueIds = Array.isArray(context.issueIds)
-    ? context.issueIds.filter(
-        (value): value is string => typeof value === "string" && value.trim().length > 0,
-      )
-    : [];
-  if (linkedIssueIds.length > 0) env.PAPERCLIP_LINKED_ISSUE_IDS = linkedIssueIds.join(",");
-
-  const wakePayloadJson = stringifyPaperclipWakePayload(context.paperclipWake);
-  if (wakePayloadJson) env.PAPERCLIP_WAKE_PAYLOAD_JSON = wakePayloadJson;
-}
-
-function resolveReportedServiceTier(
-  authMode: AgyAuthMode,
-  lowCostMode: AgyLowCostMode,
-  proxyStats: GeminiProxyStats | null,
-): string | undefined {
-  if (authMode !== "gemini") return undefined;
-  if (proxyStats) {
-    if (proxyStats.batchTurns > 0) return "batch";
-    if (proxyStats.flexTurns > 0) return "flex";
-  }
-  if (lowCostMode === "batch") return "batch";
-  if (lowCostMode === "flex" || lowCostMode === "auto") return "flex";
-  return "standard";
-}
-
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn } = ctx;
 
@@ -156,16 +96,21 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   });
   const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
 
-  const command = asString(config.command, "agy");
+  const command = asString(config.command, "").trim() || defaultAgyCommand();
   const configuredModel = asString(config.model, DEFAULT_AGY_MODEL).trim();
   const effort = asString(config.effort, "").trim();
   const mode = asString(config.mode, "").trim();
   const agyAgent = asString(config.agyAgent, "").trim();
   const sandbox = asBoolean(config.sandbox, false);
   const disableSlashCommands = asBoolean(config.disableSlashCommands, false);
-  const extraArgs = parseExtraArgs(config.extraArgs);
+  const extraArgsParse = parseExtraArgsWithWarnings(config.extraArgs);
+  const extraArgs = extraArgsParse.args;
   const timeoutSec = asNumber(config.timeoutSec, DEFAULT_TIMEOUT_SEC);
   const graceSec = asNumber(config.graceSec, DEFAULT_GRACE_SEC);
+
+  for (const warning of extraArgsParse.warnings) {
+    await onLog("stdout", `[paperclip] Warning: ${warning}\n`);
+  }
 
   // ── Workspace resolution ──────────────────────────────────────────────────
   const workspaceContext = parseObject(context.paperclipWorkspace);
@@ -298,7 +243,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       liveGeminiApiModelIds: catalog?.geminiApiModelIds,
       pickLiveEquivalent: catalog
         ? (requested) =>
-            pickLiveGeminiApiEquivalent(requested, catalog.geminiApiModelIds, catalog.effortLevels)
+            pickLiveGeminiApiEquivalent(
+              requested,
+              catalog.geminiApiModelIds,
+              catalog.effortLevels,
+              effort,
+            )
         : undefined,
     });
   };
@@ -334,6 +284,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const storedCwd = asString(runtimeSessionParams.cwd, "");
   const storedAuthMode = asString(runtimeSessionParams.authMode, "");
   const storedSwarmActive = asString(runtimeSessionParams.swarmActive, "") === "true";
+  const storedInstructionsHash = asString(runtimeSessionParams.instructionsHash, "");
   const storedRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
 
   const effectiveStoredAuthMode: AgyAuthMode | "" =
@@ -370,6 +321,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 
   // ── Prompt & Args ─────────────────────────────────────────────────────────
+  // Remote targets may not be Windows even when Paperclip is, so only a local
+  // Windows host gets the PowerShell recipe.
+  const promptShell: "posix" | "powershell" =
+    !executionTargetIsRemote && process.platform === "win32" ? "powershell" : "posix";
   const initialBuilt = await buildAgyPrompt({
     config,
     context,
@@ -378,6 +333,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     runId,
     conversationId,
     onLog,
+    shell: promptShell,
+    previousInstructionsHash: conversationId ? storedInstructionsHash || null : null,
     swarm: {
       mode: prefs.swarmMode,
       workerModel: prefs.swarmWorkerModel,
@@ -542,6 +499,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         model: attemptModel,
         proxyStats: statsSnapshot,
         swarmActivated: built.swarmActivated,
+        instructionsHash: built.instructionsHash,
       };
     } finally {
       if (proxyLease) {
@@ -559,8 +517,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     return exitFailed || statusFailed || missingResult;
   };
 
-  const toResult = (attempt: Attempt, isRetry: boolean): AdapterExecutionResult => {
+  const toResult = (
+    attempt: Attempt,
+    isRetry: boolean,
+    carriedUsage: AdapterExecutionResult["usage"],
+    previousAttempts: PreviousAttemptSummary[],
+  ): AdapterExecutionResult => {
     const { proc, parsed } = attempt;
+    const usage = addUsage(carriedUsage, parsed.usage);
     const requiresAuth = detectAgyAuthRequired({
       stdout: proc.stdout,
       stderr: proc.stderr,
@@ -589,6 +553,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           cwd: effectiveExecutionCwd,
           authMode: attempt.authMode,
           ...(isSwarmSession ? { swarmActive: "true" } : {}),
+          ...(attempt.instructionsHash
+            ? { instructionsHash: attempt.instructionsHash }
+            : !isRetry && canResume && storedInstructionsHash
+              ? { instructionsHash: storedInstructionsHash }
+              : {}),
           ...(workspaceId ? { workspaceId } : {}),
           ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
@@ -613,11 +582,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         : null;
 
     const billingType = attempt.authMode === "gemini" ? ("api" as const) : ("subscription" as const);
-    const serviceTier = resolveReportedServiceTier(
-      attempt.authMode,
-      prefs.lowCostMode,
-      attempt.proxyStats,
-    );
+    const serviceTier = resolveReportedServiceTier(attempt.authMode, attempt.proxyStats);
     const pricingContext = serviceTier ? { serviceTier } : undefined;
 
     if (proc.timedOut) {
@@ -628,7 +593,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         errorMessage: `Timed out after ${timeoutSec}s`,
         errorCode: classifyErrorCode(),
         errorFamily,
-        usage: parsed.usage,
+        usage,
         usageBasis: "per_run",
         sessionId: resolvedConversationId,
         sessionParams,
@@ -638,7 +603,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         model: resolvedModel,
         billingType,
         ...(pricingContext ? { pricingContext } : {}),
-        resultJson: buildResultJson(parsed, proc.stdout, proc.stderr),
+        resultJson: buildResultJson(parsed, proc.stdout, proc.stderr, previousAttempts),
       };
     }
 
@@ -646,11 +611,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const failed = isAttemptFailed(attempt);
 
     const errorMessage = failed
-      ? parsed.errorMessage ??
-        firstNonEmptyLine(proc.stderr) ??
-        (missingResult
-          ? "agy exited without emitting a result event; the stream-json output was truncated."
-          : `agy exited with code ${proc.exitCode ?? -1}`)
+      ? describeAttemptFailure({
+          parsedErrorMessage: parsed.errorMessage,
+          stderr: proc.stderr,
+          missingResult,
+          exitCode: proc.exitCode,
+        })
       : null;
 
     return {
@@ -660,7 +626,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       errorMessage: errorMessage || null,
       errorCode: failed ? classifyErrorCode() : null,
       errorFamily: failed ? errorFamily : null,
-      usage: parsed.usage,
+      usage,
       usageBasis: "per_run",
       sessionId: resolvedConversationId,
       sessionParams,
@@ -670,7 +636,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       model: resolvedModel,
       billingType,
       ...(pricingContext ? { pricingContext } : {}),
-      resultJson: buildResultJson(parsed, proc.stdout, proc.stderr),
+      resultJson: buildResultJson(parsed, proc.stdout, proc.stderr, previousAttempts),
       summary: parsed.summary,
       clearSession: failed && resolvedConversationId === null && storedConversationId.length > 0,
     };
@@ -683,6 +649,22 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     initialBuilt,
   );
   let didRetry = false;
+  // Same-backend retries bill the same plan, so their usage is summed into the
+  // result. A retry on another backend (account -> API key) is recorded under
+  // previous_attempts instead, so subscription tokens are not billed as API.
+  let carriedUsage: AdapterExecutionResult["usage"] = undefined;
+  const previousAttempts: PreviousAttemptSummary[] = [];
+  const recordPrevious = (attempt: Attempt, reason: string, nextAuthMode: AgyAuthMode) => {
+    previousAttempts.push({
+      authMode: attempt.authMode,
+      model: attempt.model,
+      exitCode: attempt.proc.exitCode,
+      reason,
+      ...(attempt.parsed.usage ? { usage: attempt.parsed.usage } : {}),
+    });
+    carriedUsage =
+      nextAuthMode === attempt.authMode ? addUsage(carriedUsage, attempt.parsed.usage) : undefined;
+  };
   let freshBuiltCache: Awaited<ReturnType<typeof buildAgyPrompt>> | null =
     conversationId === null ? initialBuilt : null;
 
@@ -696,6 +678,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         runId,
         conversationId: null,
         onLog,
+        shell: promptShell,
         swarm: {
           mode: prefs.swarmMode,
           workerModel: prefs.swarmWorkerModel,
@@ -719,6 +702,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       `[paperclip] agy conversation "${conversationId}" is unavailable; retrying with a fresh conversation.\n`,
     );
     didRetry = true;
+    recordPrevious(latest, "conversation_unavailable", initialAuthMode);
     latest = await runAttempt(null, initialAuthMode, initialModelChoice.model, await getFreshBuilt());
   }
 
@@ -754,6 +738,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ".\n",
       );
       didRetry = true;
+      recordPrevious(latest, "account_quota_exhausted", "gemini");
       latest = await runAttempt(null, "gemini", fallbackChoice.model, await getFreshBuilt());
     } else if (!prefs.fallbackToGeminiApiKey) {
       await onLog(
@@ -770,31 +755,5 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
   }
 
-  return toResult(latest, didRetry);
-}
-
-function buildResultJson(
-  parsed: AgyParsedStream,
-  stdout: string,
-  stderr: string,
-): Record<string, unknown> {
-  if (parsed.resultEvent) {
-    return {
-      conversationContinuation: "continue_conversation_v1",
-      ...parsed.resultEvent,
-      ...(parsed.thinkingTokens !== null ? { thinking_tokens: parsed.thinkingTokens } : {}),
-      ...(parsed.tools.length > 0
-        ? { tool_invocations: parsed.tools.map((tool) => tool.name) }
-        : {}),
-      ...(parsed.swarm ? { swarm: parsed.swarm } : {}),
-      ...(parsed.malformedLines > 0 ? { malformed_stream_lines: parsed.malformedLines } : {}),
-    };
-  }
-  return {
-    conversationContinuation: "continue_conversation_v1",
-    stdout,
-    stderr,
-    ...(parsed.swarm ? { swarm: parsed.swarm } : {}),
-    ...(parsed.malformedLines > 0 ? { malformed_stream_lines: parsed.malformedLines } : {}),
-  };
+  return toResult(latest, didRetry, carriedUsage, previousAttempts);
 }

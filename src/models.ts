@@ -11,9 +11,6 @@
  * availability changes, `refreshModels()` is invoked, or the 5-minute TTL expires.
  */
 
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
 import type { AdapterModel } from "@paperclipai/adapter-utils";
 
 import {
@@ -22,6 +19,7 @@ import {
   stripEffortSuffix,
 } from "./cli-capabilities.js";
 import { AGY_ACCOUNT_SETTINGS_JSON, AGY_GEMINI_SETTINGS_JSON } from "./config-env.js";
+import { execAgyFile } from "./exec.js";
 
 export interface AdapterModelProfileDefinition {
   key: string;
@@ -61,8 +59,6 @@ export interface AgyModelCatalog {
   cliVersion: string | null;
   fetchedAt: number;
 }
-
-const execFileAsync = promisify(execFile);
 
 /** Sentinel meaning "let agy pick" — the adapter omits --model entirely. */
 export const DEFAULT_AGY_MODEL = "auto";
@@ -160,7 +156,7 @@ async function runAgyModels(
   env: NodeJS.ProcessEnv,
 ): Promise<AdapterModel[]> {
   try {
-    const { stdout } = await execFileAsync(command, ["--settings", settingsJson, "models"], {
+    const { stdout } = await execAgyFile(command, ["--settings", settingsJson, "models"], {
       env,
       timeout: 25_000,
       maxBuffer: 4 * 1024 * 1024,
@@ -189,7 +185,7 @@ export async function discoverAgyModelCatalog(opts?: {
   env?: NodeJS.ProcessEnv;
   forceRefresh?: boolean;
 }): Promise<AgyModelCatalog> {
-  const command = opts?.command?.trim() || "agy";
+  const command = opts?.command?.trim() || defaultAgyCommand();
   const baseEnv = opts?.env ?? process.env;
   const geminiApiKey =
     (opts?.geminiApiKey !== undefined ? opts.geminiApiKey : baseEnv.GEMINI_API_KEY)?.trim() || null;
@@ -213,12 +209,16 @@ export async function discoverAgyModelCatalog(opts?: {
   }
 
   const runDiscovery = async (): Promise<AgyModelCatalog> => {
-    const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
-    if (geminiApiKey) childEnv.GEMINI_API_KEY = geminiApiKey;
+    // The account-plan listing never needs the API key; only the Gemini API
+    // listing gets it.
+    const accountEnv: NodeJS.ProcessEnv = { ...baseEnv };
+    delete accountEnv.GEMINI_API_KEY;
+    const geminiEnv: NodeJS.ProcessEnv = { ...baseEnv };
+    if (geminiApiKey) geminiEnv.GEMINI_API_KEY = geminiApiKey;
 
     const [accountList, geminiList, apiMeta] = await Promise.all([
-      runAgyModels(command, AGY_ACCOUNT_SETTINGS_JSON, childEnv),
-      geminiApiKey ? runAgyModels(command, AGY_GEMINI_SETTINGS_JSON, childEnv) : Promise.resolve([]),
+      runAgyModels(command, AGY_ACCOUNT_SETTINGS_JSON, accountEnv),
+      geminiApiKey ? runAgyModels(command, AGY_GEMINI_SETTINGS_JSON, geminiEnv) : Promise.resolve([]),
       geminiApiKey
         ? fetchGeminiApiModelsMetadata({ apiKey: geminiApiKey, baseUrl: upstreamBaseUrl || undefined })
         : Promise.resolve(new Map<string, GeminiApiModelMeta>()),
@@ -366,6 +366,7 @@ export function pickLiveGeminiApiEquivalent(
   requestedModel: string,
   liveGeminiApiModelIds: ReadonlySet<string>,
   effortLevels: readonly string[] = DEFAULT_EFFORT_LEVELS,
+  preferredEffort?: string,
 ): string | null {
   if (liveGeminiApiModelIds.size === 0) return null;
   const ids = [...liveGeminiApiModelIds];
@@ -402,19 +403,56 @@ export function pickLiveGeminiApiEquivalent(
       return effortTierRank(b, effortLevels) - effortTierRank(a, effortLevels);
     });
 
+  // This choice runs on a paid key, so when the agent asked for a specific
+  // effort tier (via the model suffix or the effort setting) keep that tier
+  // instead of silently jumping to the most expensive one.
+  const requestedEffort = (() => {
+    const explicit = preferredEffort?.trim().toLowerCase() ?? "";
+    if (explicit && effortLevels.some((level) => level.toLowerCase() === explicit)) return explicit;
+    for (const level of effortLevels) {
+      if (lower.endsWith(`-${level.toLowerCase()}`)) return level.toLowerCase();
+    }
+    return "";
+  })();
+  const pickFrom = (list: string[]): string | null => {
+    const sorted = sortBest(list);
+    if (requestedEffort) {
+      const top = sorted[0];
+      if (top) {
+        const topBase = stripEffortSuffix(top, effortLevels).toLowerCase();
+        const sameTier = sorted.find(
+          (id) =>
+            stripEffortSuffix(id, effortLevels).toLowerCase() === topBase &&
+            id.toLowerCase().endsWith(`-${requestedEffort}`),
+        );
+        if (sameTier) return sameTier;
+      }
+    }
+    return sorted[0] ?? null;
+  };
+
   if (familyHint) {
     const familyMatches = ids.filter((id) =>
       id.toLowerCase().includes(`-${familyHint}-`) || id.toLowerCase().endsWith(`-${familyHint}`),
     );
     if (familyMatches.length > 0) {
-      return sortBest(familyMatches)[0]!;
+      return pickFrom(familyMatches);
     }
   }
 
-  return sortBest(ids)[0] ?? null;
+  return pickFrom(ids);
 }
 
-export async function listAgyModels(command = "agy"): Promise<AdapterModel[]> {
+/**
+ * Command used by entry points Paperclip calls without an agent config
+ * (`listModels`, `refreshModels`, `getConfigSchema`, `getQuotaWindows`).
+ * `AGY_COMMAND` lets an operator point those at a non-PATH install.
+ */
+export function defaultAgyCommand(): string {
+  return process.env.AGY_COMMAND?.trim() || "agy";
+}
+
+export async function listAgyModels(command = defaultAgyCommand()): Promise<AdapterModel[]> {
   try {
     const catalog = await discoverAgyModelCatalog({ command });
     if (catalog.models.length > 1) {
@@ -426,7 +464,7 @@ export async function listAgyModels(command = "agy"): Promise<AdapterModel[]> {
   return models;
 }
 
-export async function refreshAgyModels(command = "agy"): Promise<AdapterModel[]> {
+export async function refreshAgyModels(command = defaultAgyCommand()): Promise<AdapterModel[]> {
   catalogCache = null;
   try {
     const catalog = await discoverAgyModelCatalog({ command, forceRefresh: true });

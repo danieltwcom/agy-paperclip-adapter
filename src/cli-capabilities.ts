@@ -6,10 +6,7 @@
  * whenever `agy` adds new reasoning effort tiers, execution modes, or flags.
  */
 
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
+import { execAgyFile, getLastAgyProbeFailure } from "./exec.js";
 
 export interface AgyCliCapabilities {
   version: string | null;
@@ -17,6 +14,11 @@ export interface AgyCliCapabilities {
   modes: string[];
   flags: Set<string>;
   fetchedAt: number;
+  /**
+   * Why probing failed, when it did. The capability lists then hold built-in
+   * defaults rather than what the installed agy supports.
+   */
+  probeError: string | null;
 }
 
 export const DEFAULT_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -113,7 +115,7 @@ async function safeExecFile(
   options: { env: NodeJS.ProcessEnv; timeout: number; maxBuffer?: number },
 ): Promise<{ stdout: string; stderr: string } | null> {
   try {
-    return await execFileAsync(file, args, options);
+    return await execAgyFile(file, args, options);
   } catch {
     return null;
   }
@@ -123,7 +125,7 @@ async function safeExecFile(
  * Probe `agy --version` and `agy --help`, caching per command with a 5-minute TTL.
  */
 export async function getAgyCliCapabilities(
-  command = "agy",
+  command = process.env.AGY_COMMAND?.trim() || "agy",
   opts?: { forceRefresh?: boolean; env?: NodeJS.ProcessEnv },
 ): Promise<AgyCliCapabilities> {
   const key = command.trim() || "agy";
@@ -133,7 +135,9 @@ export async function getAgyCliCapabilities(
     return cached;
   }
 
-  const childEnv = opts?.env ?? process.env;
+  // `--version` / `--help` never need credentials; keep the API key out.
+  const childEnv: NodeJS.ProcessEnv = { ...(opts?.env ?? process.env) };
+  delete childEnv.GEMINI_API_KEY;
   const [verResult, helpResult] = await Promise.all([
     safeExecFile(key, ["--version"], { env: childEnv, timeout: 10_000 }),
     safeExecFile(key, ["--help"], { env: childEnv, timeout: 10_000, maxBuffer: 1024 * 1024 }),
@@ -154,6 +158,7 @@ export async function getAgyCliCapabilities(
     modes: parsed.modes,
     flags: parsed.flags,
     fetchedAt: now,
+    probeError: verResult && helpResult ? null : getLastAgyProbeFailure(key) ?? "agy could not be probed",
   };
   capabilityCache.set(key, result);
   return result;

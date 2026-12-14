@@ -102,9 +102,24 @@ test("live Gemini API metadata parsing, dynamic fallback mapping, and cheapest m
     pickLiveGeminiApiEquivalent("gemini-pro-orchestrator-argon", liveGeminiIds),
     "gemini-4-argon-high",
   );
+  // A requested effort tier (here from the model suffix) is kept on the paid
+  // fallback instead of jumping to the most expensive tier.
   assert.equal(
     pickLiveGeminiApiEquivalent("claude-opus-5-5-high", liveGeminiIds),
+    "gemini-4-neon-high",
+  );
+  assert.equal(
+    pickLiveGeminiApiEquivalent("claude-opus-5-5", liveGeminiIds),
     "gemini-4-neon-xhigh",
+  );
+  assert.equal(
+    pickLiveGeminiApiEquivalent("gemini-pro-orchestrator-neon", liveGeminiIds, undefined, "low"),
+    "gemini-4-neon-low",
+  );
+  assert.equal(
+    pickLiveGeminiApiEquivalent("gemini-pro-orchestrator-neon", liveGeminiIds, undefined, "medium"),
+    "gemini-4-neon-xhigh",
+    "falls back to the top tier when the requested tier is not live",
   );
 
   // Uses live picker inside resolveApiFallbackModel

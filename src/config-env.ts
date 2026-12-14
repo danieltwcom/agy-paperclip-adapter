@@ -14,6 +14,8 @@ import {
 
 import {
   normalizeAuthMode,
+  parseNonNegativeInt,
+  parsePositiveNumber,
   normalizeLowCostMode,
   normalizeSwarmMode,
   normalizeSwarmWorkspace,
@@ -111,12 +113,10 @@ export function resolveEffectiveAgentPreferences(
   const perAgentFallbackModel = asString(config.fallbackModel, "").trim();
   const fallbackModel = perAgentFallbackModel || globalSettings.fallbackModel;
 
-  const perAgentBatchTimeout =
-    typeof config.batchTurnTimeoutSec === "number" &&
-    Number.isFinite(config.batchTurnTimeoutSec) &&
-    config.batchTurnTimeoutSec > 0
-      ? config.batchTurnTimeoutSec
-      : null;
+  // The settings form stores numbers as strings, so accept both.
+  const perAgentBatchTimeout = parsePositiveNumber(config.batchTurnTimeoutSec);
+  const perAgentCoalesceMs = parseNonNegativeInt(config.batchCoalesceMs);
+  const perAgentFlexRetries = parseNonNegativeInt(config.flexMaxRetries);
 
   const perAgentSwarmMode = normalizeSwarmMode(config.swarmMode);
   const swarmMode: AgySwarmMode = perAgentSwarmMode ?? globalSettings.swarmMode;
@@ -144,8 +144,8 @@ export function resolveEffectiveAgentPreferences(
     lowCostMode,
     fallbackModel,
     batchTurnTimeoutSec: perAgentBatchTimeout ?? globalSettings.batchTurnTimeoutSec,
-    batchCoalesceMs: globalSettings.batchCoalesceMs,
-    flexMaxRetries: globalSettings.flexMaxRetries,
+    batchCoalesceMs: perAgentCoalesceMs ?? globalSettings.batchCoalesceMs,
+    flexMaxRetries: perAgentFlexRetries ?? globalSettings.flexMaxRetries,
     swarmMode,
     swarmWorkerModel,
     swarmMaxWorkers,
@@ -268,13 +268,25 @@ export function resolveApiFallbackModel(
  * unquoted Windows backslashes (`C:\path\to\dir`) literal.
  */
 export function parseExtraArgs(raw: unknown): string[] {
+  return parseExtraArgsWithWarnings(raw).args;
+}
+
+/**
+ * parseExtraArgs plus operator-facing warnings, currently for an unterminated
+ * quote (the rest of the line is then taken as one argument, which is rarely
+ * what was meant).
+ */
+export function parseExtraArgsWithWarnings(raw: unknown): { args: string[]; warnings: string[] } {
   if (Array.isArray(raw)) {
-    return raw
-      .filter((item): item is string => typeof item === "string")
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0);
+    return {
+      args: raw
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0),
+      warnings: [],
+    };
   }
-  if (typeof raw !== "string") return [];
+  if (typeof raw !== "string") return { args: [], warnings: [] };
 
   const tokens: string[] = [];
   let current = "";
@@ -320,7 +332,14 @@ export function parseExtraArgs(raw: unknown): string[] {
   }
 
   if (inToken) tokens.push(current);
-  return tokens;
+  const warnings =
+    quote !== null
+      ? [
+          `Extra arguments have an unterminated ${quote === '"' ? "double" : "single"} quote; ` +
+            `the last argument was read as ${JSON.stringify(current)}.`,
+        ]
+      : [];
+  return { args: tokens, warnings };
 }
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;

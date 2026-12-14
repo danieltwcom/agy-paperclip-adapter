@@ -125,7 +125,7 @@ export function normalizeSwarmWorkspace(raw: unknown): AgySwarmWorkspace | null 
   return null;
 }
 
-function parsePositiveNumber(raw: unknown): number | null {
+export function parsePositiveNumber(raw: unknown): number | null {
   if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
   if (typeof raw === "string" && raw.trim().length > 0) {
     const n = Number(raw.trim());
@@ -134,7 +134,7 @@ function parsePositiveNumber(raw: unknown): number | null {
   return null;
 }
 
-function parseNonNegativeInt(raw: unknown): number | null {
+export function parseNonNegativeInt(raw: unknown): number | null {
   if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) return raw;
   if (typeof raw === "string" && raw.trim().length > 0) {
     const n = Number(raw.trim());
@@ -148,11 +148,32 @@ function parseNonNegativeInt(raw: unknown): number | null {
  * if missing or invalid).
  */
 export function readGlobalConfigFile(configPath?: string): AgyGlobalConfigFile {
+  return readGlobalConfigFileDiagnostics(configPath).config;
+}
+
+/**
+ * Same as readGlobalConfigFile, but also reports why a present file was
+ * ignored (unreadable or invalid JSON) so `testEnvironment` can warn instead of
+ * silently falling back to built-in defaults. A missing file is not an error.
+ */
+export function readGlobalConfigFileDiagnostics(configPath?: string): {
+  config: AgyGlobalConfigFile;
+  error: string | null;
+} {
   const filePath = configPath ?? defaultGlobalConfigPath();
+  let raw: string;
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code === "ENOENT") return { config: {}, error: null };
+    return { config: {}, error: err instanceof Error ? err.message : String(err) };
+  }
+  try {
     const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { config: {}, error: "expected a JSON object at the top level" };
+    }
     const rec = parsed as Record<string, unknown>;
     const out: AgyGlobalConfigFile = {};
     const auth = normalizeAuthMode(rec.authMethod ?? rec.modelProvider);
@@ -183,9 +204,9 @@ export function readGlobalConfigFile(configPath?: string): AgyGlobalConfigFile {
     if (maxWorkers !== null && maxWorkers > 0) out.swarmMaxWorkers = maxWorkers;
     const swarmWorkspace = normalizeSwarmWorkspace(rec.swarmWorkspace);
     if (swarmWorkspace !== null) out.swarmWorkspace = swarmWorkspace;
-    return out;
-  } catch {
-    return {};
+    return { config: out, error: null };
+  } catch (err) {
+    return { config: {}, error: `invalid JSON (${err instanceof Error ? err.message : String(err)})` };
   }
 }
 

@@ -65,6 +65,8 @@ interface PendingBatchItem {
   key: string;
   requestBody: Record<string, unknown>;
   isSse: boolean;
+  /** True for non-SSE `:streamGenerateContent`, whose real response is a JSON array. */
+  wrapInArray: boolean;
   timeoutMs: number;
   signal: AbortSignal;
   resolve: (response: Record<string, unknown>) => void;
@@ -80,6 +82,12 @@ interface BatchJobRecord {
   requestCount: number;
   createdAt: string;
   updatedAt: string;
+  /** Process that submitted and is polling the job. */
+  pid?: number;
+  /** Truncated sha256 of the API key (never the key itself), to match orphans to a key. */
+  keyHash?: string;
+  upstreamBaseUrl?: string;
+  apiVersion?: string;
 }
 
 class BatchTurnError extends Error {
@@ -267,6 +275,77 @@ function updateBatchJobLedger(
   return next;
 }
 
+// ── Orphaned batch job sweep ─────────────────────────────────────────────────
+//
+// The ledger used to be write-only: a job submitted by a Paperclip process that
+// then crashed kept running (and billing) with nobody polling it. Now, the
+// first time this process submits a batch for a given key, it cancels ledger
+// entries for that key whose submitting process is gone. The key is needed to
+// cancel, which is why the sweep runs lazily per key rather than at startup.
+
+const sweptKeyHashes = new Set<string>();
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means it exists but belongs to someone else.
+    return (err as { code?: unknown } | null)?.code === "EPERM";
+  }
+}
+
+export async function sweepOrphanedBatchJobs(params: {
+  jobsFilePath: string;
+  upstreamBaseUrl: string;
+  apiKey: string;
+  onLog?: (message: string) => void | Promise<void>;
+  /** Injectable for tests. */
+  isAlive?: (pid: number) => boolean;
+}): Promise<string[]> {
+  const keyHash = hashKey(params.apiKey);
+  const isAlive = params.isAlive ?? isProcessAlive;
+  let orphans: BatchJobRecord[] = [];
+  try {
+    const raw = await fs.readFile(params.jobsFilePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      orphans = Object.values(parsed as Record<string, BatchJobRecord>).filter(
+        (job) =>
+          job &&
+          typeof job.name === "string" &&
+          job.keyHash === keyHash &&
+          (job.upstreamBaseUrl ?? params.upstreamBaseUrl) === params.upstreamBaseUrl &&
+          typeof job.pid === "number" &&
+          !isAlive(job.pid),
+      );
+    }
+  } catch {
+    return [];
+  }
+  const cancelled: string[] = [];
+  for (const job of orphans) {
+    await cancelBatchJobBestEffort(
+      params.upstreamBaseUrl,
+      job.apiVersion ?? "v1beta",
+      job.name,
+      params.apiKey,
+    );
+    cancelled.push(job.name);
+  }
+  if (cancelled.length > 0) {
+    await updateBatchJobLedger(params.jobsFilePath, (jobs) => {
+      for (const name of cancelled) delete jobs[name];
+    });
+    void params.onLog?.(
+      `[paperclip] Cancelled ${cancelled.length} orphaned Gemini Batch API job(s) left by a previous Paperclip process: ${cancelled.join(", ")}.\n`,
+    );
+  }
+  return cancelled;
+}
+
 // ── Cross-agent Batch Coalescer ──────────────────────────────────────────────
 interface CoalesceBucket {
   upstreamBaseUrl: string;
@@ -294,6 +373,7 @@ function enqueueCoalescedBatchRequest(params: {
   apiKey: string;
   requestBody: Record<string, unknown>;
   isSse: boolean;
+  wrapInArray: boolean;
   timeoutMs: number;
   coalesceMs: number;
   pollIntervalsMs: number[];
@@ -335,6 +415,7 @@ function enqueueCoalescedBatchRequest(params: {
       key: `req-${bucket.items.length}-${crypto.randomBytes(3).toString("hex")}`,
       requestBody: cleanBody,
       isSse: params.isSse,
+      wrapInArray: params.wrapInArray,
       timeoutMs: params.timeoutMs,
       signal: params.signal,
       resolve,
@@ -394,6 +475,12 @@ async function executeCoalescedBatchJob(
   items: PendingBatchItem[],
 ): Promise<void> {
   const { upstreamBaseUrl, apiVersion, model, apiKey, pollIntervalsMs, jobsFilePath } = bucket;
+  const keyHash = hashKey(apiKey);
+  if (!sweptKeyHashes.has(keyHash)) {
+    sweptKeyHashes.add(keyHash);
+    const firstLog = items.find((item) => item.onLog)?.onLog;
+    await sweepOrphanedBatchJobs({ jobsFilePath, upstreamBaseUrl, apiKey, onLog: firstLog });
+  }
   const createUrl = `${upstreamBaseUrl}/${apiVersion}/models/${encodeURIComponent(model)}:batchGenerateContent`;
   const payload = {
     batch: {
@@ -454,6 +541,10 @@ async function executeCoalescedBatchJob(
         requestCount: items.length,
         createdAt: nowIso,
         updatedAt: nowIso,
+        pid: process.pid,
+        keyHash,
+        upstreamBaseUrl,
+        apiVersion,
       };
     });
 
@@ -499,7 +590,13 @@ async function executeCoalescedBatchJob(
         const waitMs =
           pollIntervalsMs[Math.min(pollAttempt, pollIntervalsMs.length - 1)] ?? 15_000;
         pollAttempt += 1;
-        await sleepAbortable(waitMs);
+        // Sleep in short slices so a job whose callers all went away is
+        // cancelled promptly instead of after up to a full poll interval.
+        const wakeAt = Date.now() + waitMs;
+        while (Date.now() < wakeAt) {
+          await sleepAbortable(Math.min(1_000, wakeAt - Date.now()));
+          if (!items.some((item) => !settledItems.has(item) && !item.signal.aborted)) break;
+        }
 
         const stillActive = items.filter((item) => !settledItems.has(item) && !item.signal.aborted);
         if (stillActive.length === 0) {
@@ -512,9 +609,17 @@ async function executeCoalescedBatchJob(
           return;
         }
 
-        const pollRes = await fetch(`${upstreamBaseUrl}/${apiVersion}/${batchName}`, {
-          headers: { "x-goog-api-key": apiKey },
-        });
+        // A network blip or a garbled body while polling is transient: the job
+        // is still running upstream, so keep polling until the deadline rather
+        // than abandoning (and still paying for) it.
+        let pollRes: Response;
+        try {
+          pollRes = await fetch(`${upstreamBaseUrl}/${apiVersion}/${batchName}`, {
+            headers: { "x-goog-api-key": apiKey },
+          });
+        } catch {
+          continue;
+        }
         if (!pollRes.ok) {
           // Transient polling error (e.g. 500/503): continue polling until deadline
           if (pollRes.status >= 500 || pollRes.status === 429) continue;
@@ -530,7 +635,12 @@ async function executeCoalescedBatchJob(
           return;
         }
 
-        const pollJson = (await pollRes.json()) as Record<string, unknown>;
+        let pollJson: Record<string, unknown>;
+        try {
+          pollJson = (await pollRes.json()) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
         const state = readBatchState(pollJson);
         const isDone = pollJson.done === true || SUCCEEDED_STATES.has(state) || FAILED_STATES.has(state);
 
@@ -628,6 +738,11 @@ async function executeCoalescedBatchJob(
       }
     }
   } catch (err) {
+    // Anything unexpected after submission: cancel the job so it does not keep
+    // running (and billing) with no one waiting for it.
+    if (batchName) {
+      await cancelBatchJobBestEffort(upstreamBaseUrl, apiVersion, batchName, apiKey);
+    }
     const wrapped =
       err instanceof BatchTurnError
         ? err
@@ -680,23 +795,40 @@ async function executeFlexRequest(params: {
       };
     }
 
-    const upstreamRes = await fetch(`${params.upstreamBaseUrl}${params.rawUrl}`, {
-      method: "POST",
-      headers,
-      body: flexBody,
-      signal: params.signal,
-    });
+    let upstreamRes: Response | null = null;
+    try {
+      upstreamRes = await fetch(`${params.upstreamBaseUrl}${params.rawUrl}`, {
+        method: "POST",
+        headers,
+        body: flexBody,
+        signal: params.signal,
+      });
+    } catch (err) {
+      if (params.signal.aborted) throw err;
+      // Connection-level failure: retry it like a shed request (still Flex).
+      lastStatus = 503;
+      lastContentType = "application/json";
+      lastBodyText = JSON.stringify({
+        error: {
+          code: 503,
+          message: `Flex request failed: ${err instanceof Error ? err.message : String(err)}`,
+          status: "UNAVAILABLE",
+        },
+      });
+    }
 
-    if (upstreamRes.ok) {
+    if (upstreamRes?.ok) {
       params.stats.flexTurns += 1;
       return { ok: true, response: upstreamRes };
     }
 
-    lastStatus = upstreamRes.status;
-    lastContentType = upstreamRes.headers.get("content-type") || "application/json";
-    lastBodyText = await upstreamRes.text().catch(() => "");
+    if (upstreamRes) {
+      lastStatus = upstreamRes.status;
+      lastContentType = upstreamRes.headers.get("content-type") || "application/json";
+      lastBodyText = await upstreamRes.text().catch(() => "");
+    }
 
-    const shed = isSheddingStatus(lastStatus, lastBodyText);
+    const shed = upstreamRes === null || isSheddingStatus(lastStatus, lastBodyText);
     if (!shed) {
       return {
         ok: false,
@@ -772,8 +904,9 @@ function sendSynthesizedGeminiResponse(
   res: http.ServerResponse,
   isSse: boolean,
   genResponse: Record<string, unknown>,
+  wrapInArray = false,
 ): void {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.headersSent) return;
   if (isSse) {
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -783,7 +916,8 @@ function sendSynthesizedGeminiResponse(
     res.end();
   } else {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(genResponse));
+    // Non-SSE `:streamGenerateContent` returns a JSON array of chunks.
+    res.end(JSON.stringify(wrapInArray ? [genResponse] : genResponse));
   }
 }
 
@@ -891,6 +1025,7 @@ export async function startGeminiLowCostProxy(
             apiKey,
             requestBody,
             isSse: parsedRoute.isSse,
+            wrapInArray: parsedRoute.method === "streamGenerateContent" && !parsedRoute.isSse,
             timeoutMs: Math.max(1_000, options.batchTurnTimeoutSec * 1000),
             coalesceMs: options.batchCoalesceMs,
             pollIntervalsMs,
@@ -899,9 +1034,14 @@ export async function startGeminiLowCostProxy(
             stats,
             onLog: options.onLog,
           });
-          sendSynthesizedGeminiResponse(res, parsedRoute.isSse, genResponse);
+          sendSynthesizedGeminiResponse(
+            res,
+            parsedRoute.isSse,
+            genResponse,
+            parsedRoute.method === "streamGenerateContent" && !parsedRoute.isSse,
+          );
         } catch (err) {
-          if (res.writableEnded) return;
+          if (res.writableEnded || res.headersSent) return;
           if (err instanceof BatchTurnError) {
             res.writeHead(err.statusCode, { "Content-Type": "application/json" });
             res.end(JSON.stringify(err.body));
@@ -953,12 +1093,15 @@ export async function startGeminiLowCostProxy(
         return;
       }
 
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.headersSent) {
         res.writeHead(flexResult.status, { "Content-Type": flexResult.contentType });
         res.end(flexResult.bodyText);
       }
     } catch (err) {
-      if (!res.writableEnded) {
+      if (res.headersSent) {
+        // Mid-stream failure: the status line is gone, so just end the stream.
+        if (!res.writableEnded) res.destroy();
+      } else if (!res.writableEnded) {
         res.writeHead(502, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({

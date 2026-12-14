@@ -315,6 +315,29 @@ export function describeRunSkillSync(sync: RunSkillSync): string[] {
   return lines;
 }
 
+/**
+ * Normalize a link target for comparison: Windows junctions read back with a
+ * `\\?\` prefix, relative links resolve against their directory, and Windows
+ * paths compare case-insensitively.
+ */
+export function normalizeSkillLinkPath(value: string, baseDir?: string): string {
+  let out = value.replace(/^\\\\\?\\/, "").replace(/^\\\?\?\\/, "");
+  out = baseDir ? path.resolve(baseDir, out) : path.resolve(out);
+  out = out.replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? out.toLowerCase() : out;
+}
+
+async function readLinkTarget(linkPath: string): Promise<string | null> {
+  const stat = await fs.lstat(linkPath).catch(() => null);
+  if (!stat?.isSymbolicLink()) return null;
+  const raw = await fs.readlink(linkPath).catch(() => null);
+  return raw ? normalizeSkillLinkPath(raw, path.dirname(linkPath)) : null;
+}
+
+async function removeLink(linkPath: string): Promise<void> {
+  await fs.unlink(linkPath).catch(() => fs.rmdir(linkPath)).catch(() => {});
+}
+
 export async function syncSkills(
   ctx: AdapterSkillContext,
   desiredSkills: string[],
@@ -336,8 +359,19 @@ export async function syncSkills(
       continue;
     }
     const target = path.join(root.skillsHome, entry.runtimeName);
+    const link = (src: string, dst: string) =>
+      fs.symlink(path.resolve(src), dst, process.platform === "win32" ? "junction" : "dir");
     try {
-      const outcome = await ensurePaperclipSkillSymlink(entry.source, target, (src, dst) => fs.symlink(path.resolve(src), dst, process.platform === "win32" ? "junction" : "dir"));
+      // In the agent's own root every link is ours, so a link still pointing at
+      // an older (but still existing) skill version is re-pointed. The shared
+      // helper leaves such links alone, which pinned agents to stale versions.
+      if (root.scope === "agent") {
+        const current = await readLinkTarget(target);
+        if (current && current !== normalizeSkillLinkPath(entry.source)) {
+          await removeLink(target);
+        }
+      }
+      const outcome = await ensurePaperclipSkillSymlink(entry.source, target, link);
       if (outcome === "skipped") {
         const existing = await fs.lstat(target).catch(() => null);
         if (existing && !existing.isSymbolicLink()) {
@@ -353,19 +387,33 @@ export async function syncSkills(
     }
   }
 
-  // Remove links this adapter previously created for skills no longer desired.
-  // Only Paperclip-owned symlinks are removed — a real directory in the skills
-  // home belongs to the operator, and in "global" scope it may well be a skill
-  // they installed by hand.
+  // Remove links for skills that are no longer desired. Real directories are
+  // never touched: they belong to the operator.
+  //  - "agent" scope: the root is owned by this adapter for this agent alone,
+  //    so any symlink that is not a desired skill is stale, including links to
+  //    skills that were removed from the company entirely (and so no longer
+  //    appear in availableEntries).
+  //  - "global" scope: shared with hand-installed skills, so only links that
+  //    point at a Paperclip skill source are removed.
   const installedBefore = await readInstalledSkillTargets(root.skillsHome);
-  const managedSources = new Set(availableEntries.map((entry) => entry.source));
+  const managedSources = new Set(
+    availableEntries.map((entry) => normalizeSkillLinkPath(entry.source)),
+  );
+  const desiredRuntimeNames = new Set(
+    availableEntries
+      .filter((entry) => desiredSet.has(entry.key))
+      .map((entry) => entry.runtimeName),
+  );
   for (const [runtimeName, installedEntry] of installedBefore) {
     if (installedEntry.kind !== "symlink") continue;
-    if (!installedEntry.targetPath || !managedSources.has(installedEntry.targetPath)) continue;
-    const entry = availableEntries.find((candidate) => candidate.runtimeName === runtimeName);
-    if (entry && desiredSet.has(entry.key)) continue;
-    const linkToRemove = path.join(root.skillsHome, runtimeName);
-    await fs.unlink(linkToRemove).catch(() => fs.rmdir(linkToRemove)).catch(() => {});
+    if (desiredRuntimeNames.has(runtimeName)) continue;
+    if (root.scope === "global") {
+      const target = installedEntry.targetPath
+        ? normalizeSkillLinkPath(installedEntry.targetPath, root.skillsHome)
+        : null;
+      if (!target || !managedSources.has(target)) continue;
+    }
+    await removeLink(path.join(root.skillsHome, runtimeName));
   }
 
   const installed = await readInstalledSkillTargets(root.skillsHome);
