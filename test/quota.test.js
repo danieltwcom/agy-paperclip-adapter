@@ -316,7 +316,7 @@ test("auth preference, GEMINI_API_KEY precedence, settings args, session authMod
 const IGNORE_PROBES = `
 {
   const probeArgs = process.argv.slice(2);
-  if (probeArgs.includes("--version") || probeArgs.includes("--help") || probeArgs.at(-1) === "models" || probeArgs.at(-1) === "usage") {
+  if (probeArgs.includes("--version") || probeArgs.includes("--help") || probeArgs.at(-1) === "models" || probeArgs.at(-1) === "usage" || probeArgs.at(-2) === "usage") {
     process.exit(0);
   }
 }

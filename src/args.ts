@@ -43,6 +43,11 @@ export interface BuildAgyArgsInput {
    * Paperclip deliver skills without writing into the workspace repo.
    */
   skillsAddDir: string | null;
+  /**
+   * Run-scoped directory holding `.agents/mcp_config.json` with Paperclip's
+   * runtime MCP servers, or null/undefined when there are none.
+   */
+  mcpAddDir?: string | null;
   sandbox: boolean;
   disableSlashCommands: boolean;
   /** Named agy agent, or "" for the default. */
@@ -148,6 +153,11 @@ export function buildAgyArgs(input: BuildAgyArgsInput): string[] {
     args.push("--add-dir", skillsAddDir);
   }
 
+  const mcpAddDir = input.mcpAddDir?.trim() ?? "";
+  if (mcpAddDir.length > 0 && path.resolve(mcpAddDir) !== path.resolve(input.cwd)) {
+    args.push("--add-dir", mcpAddDir);
+  }
+
   const printTimeoutSec = resolveAgyPrintTimeoutSec(input.timeoutSec);
   if (printTimeoutSec > 0) args.push("--print-timeout", `${printTimeoutSec}s`);
 
@@ -179,7 +189,7 @@ export function buildAgyArgs(input: BuildAgyArgsInput): string[] {
 /** Operator-facing notes explaining the non-obvious flags. */
 export function describeAgyArgs(
   input: Pick<BuildAgyArgsInput, "cwd" | "sandbox" | "timeoutSec"> &
-    Partial<Pick<BuildAgyArgsInput, "skillsAddDir" | "useStdin" | "authMode" | "modelProvider">>,
+    Partial<Pick<BuildAgyArgsInput, "skillsAddDir" | "mcpAddDir" | "useStdin" | "authMode" | "modelProvider">>,
 ): string[] {
   const notes = [
     input.useStdin
@@ -192,6 +202,12 @@ export function describeAgyArgs(
   if (skillsAddDir.length > 0 && path.resolve(skillsAddDir) !== path.resolve(input.cwd)) {
     notes.push(
       `Added --add-dir ${skillsAddDir} so agy loads the Paperclip skills synced to ${skillsAddDir}/.agents/skills.`,
+    );
+  }
+  const mcpAddDir = input.mcpAddDir?.trim() ?? "";
+  if (mcpAddDir.length > 0) {
+    notes.push(
+      `Added --add-dir ${mcpAddDir} so agy loads Paperclip's runtime MCP servers from ${mcpAddDir}/.agents/mcp_config.json (removed after the run).`,
     );
   }
   const printTimeoutSec = resolveAgyPrintTimeoutSec(input.timeoutSec);

@@ -144,6 +144,17 @@ at a directory that does not exist in the target.
   `usageBasis: "per_run"`. Reporting it as cumulative would double-count.
 - **Billing:** reported as a Google subscription. `provider` reflects the *upstream*
   model vendor, since Antigravity also fronts Anthropic and OpenAI models.
+- **Session rotation:** when a run starts a fresh conversation and the host offers a
+  fresh-session handoff, the adapter adds that bounded history to the prompt, so a
+  rotated session does not start cold.
+- **Events and usage checkpoints:** quota fallback, quota exhaustion, MCP passthrough
+  and skill-sync warnings are also sent as structured runtime events (`agy.*`). Usage
+  is reported through the host's usage checkpoint hook while agy streams and once per
+  attempt, so a run that dies midway is still accounted for.
+- **Model detection:** Paperclip can pre-fill the model from agy's own settings
+  (`~/.gemini/antigravity-cli/settings.json`, override with `AGY_SETTINGS_PATH`).
+- **Sign-in check:** **Test environment** runs `agy login --status` and reports a
+  signed-out CLI directly, before trying to list models.
 - **Failure classification:** auth, quota and transient-network failures get distinct
   error codes (`agy_auth_required`, `agy_quota_exhausted`, `agy_network_unavailable`) so
   Paperclip can retry or escalate appropriately instead of treating every failure alike.
@@ -156,6 +167,31 @@ at a directory that does not exist in the target.
 - **Retries:** a retry on the same backend (fresh conversation) adds its usage to the
   run. A retry on another backend (account quota -> API key) is recorded under
   `resultJson.previous_attempts` instead, so plan tokens are not billed as API tokens.
+
+## Paperclip MCP servers
+
+Paperclip gives each run its MCP servers (the connectors attached to the agent) and,
+on newer hosts, its own run-scoped control tools. The adapter writes them to a
+run-scoped `.agents/mcp_config.json` under `~/.agy-paperclip/mcp-runs/<run id>/` and
+adds that folder with `--add-dir`, next to the workspace and the skills root. Nothing is
+written into your repository or into agy's global `~/.gemini/config/mcp_config.json`.
+
+- The file holds bearer tokens, so it is created owner-only and deleted when the run
+  ends, however it ends. Folders left by a crashed process are swept after 24 hours.
+- agy only supports Streamable HTTP for remote servers, which is what Paperclip serves.
+- Checked against agy 1.5.30: a headless run loads the file from any `--add-dir` root
+  and sends the configured `Authorization` header. agy does not report an unreachable
+  MCP server in its output, and `agy mcp list` does not show these per-run servers.
+- Turn it off per agent with **Pass Paperclip MCP servers to agy**, or for every agent
+  with `"mcpPassthrough": false` in `~/.agy-paperclip/config.json`.
+- Remote execution targets are skipped: the file would be written on the wrong machine.
+
+## Cancellation
+
+On Paperclip hosts that pass a cancellation signal, stopping a run sends agy `SIGTERM`
+(process group) and `SIGKILL` after `graceSec`; on Windows it uses `taskkill /T`, then
+`/T /F`. Stopping agy closes its requests to the low-cost proxy, which cancels any
+in-flight Batch job. The run returns `errorCode: "cancelled"` and is not retried.
 
 ## Cost safety and state files
 
@@ -171,6 +207,22 @@ agent's auth method is `gemini`, or when **Fallback to Gemini API key** is enabl
   (orchestrators, Claude, GPT) map to the newest matching Gemini API family, **at the
   effort tier you asked for** (the `effort` setting or the model's own suffix) when that
   tier is live, else the highest tier.
+- **Cost estimates:** Gemini API prices vary by model and change over time, so the
+  adapter ships no price table. Add your own rates to `~/.agy-paperclip/config.json`
+  (or per agent as `apiPricing`) and key-billed runs report `costUsd` with
+  `costStatus: "estimated"`, halved for Batch and Flex:
+
+  ```json
+  {
+    "apiPricing": {
+      "gemini-4-neon": { "inputPerMTokUsd": 2.0, "outputPerMTokUsd": 12.0, "cachedInputPerMTokUsd": 0.2 }
+    }
+  }
+  ```
+
+  Keys match a model id exactly or as its longest prefix, so `gemini-4-neon` also
+  covers `gemini-4-neon-high`. Without a matching rate no cost is reported and
+  Paperclip's own rate card applies. Google-account runs never report a cost.
 - **Low-cost mode** (`flex` / `batch` / `auto`) routes key-billed calls through a local
   loopback proxy that never escalates to Standard pricing. Batch submits every model
   turn as its own Batch API job, and jobs can take minutes or longer, so prefer Flex for
@@ -184,6 +236,14 @@ State files, all safe to delete while Paperclip is stopped:
 | `~/.agy-paperclip/quota-state.json` | Shared Google-account quota snapshot and cooldowns. Delete it to clear a cooldown immediately | `AGY_QUOTA_STATE_PATH` |
 | `~/.agy-paperclip/batch-jobs.json` | Ledger of in-flight Batch API jobs (name, pid, key *hash*). Jobs whose process died are cancelled the next time a batch is sent with the same key | `AGY_BATCH_JOBS_PATH` |
 | `~/.agy-paperclip/config.json` | Global defaults (hot-reloaded). Invalid JSON is reported by **Test environment** | `AGY_GLOBAL_CONFIG_PATH` |
+| `~/.agy-paperclip/mcp-runs/<run id>/` | Run-scoped MCP config with bearer tokens. Removed when the run ends | `AGY_PAPERCLIP_STATE_DIR` |
+
+When the account quota runs out and no fallback is allowed, the failed run carries
+`retryNotBefore` set to the reset time, so Paperclip waits for the reset instead of
+retrying into the same limit.
+
+Quota is read with `agy usage --json` (agy 1.5.22+), falling back to the text table on
+older versions.
 
 A reactive cooldown uses the reset time from `agy usage` when available. A reset time
 scraped from error output is only trusted when it is in the future and within a week;

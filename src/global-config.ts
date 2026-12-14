@@ -24,6 +24,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { parseApiPricingTable, type AgyApiPricingTable } from "./cost.js";
+
 export type AgyAuthMode = "account" | "gemini";
 export type AgyLowCostMode = "off" | "auto" | "flex" | "batch";
 export type AgySwarmMode = "off" | "on_demand" | "always";
@@ -41,6 +43,10 @@ export interface AgyGlobalConfigFile {
   swarmWorkerModel?: string;
   swarmMaxWorkers?: number;
   swarmWorkspace?: AgySwarmWorkspace;
+  /** Operator rate card for Gemini API key cost estimates (see cost.ts). */
+  apiPricing?: AgyApiPricingTable;
+  /** Pass Paperclip's runtime MCP servers to agy (default true). */
+  mcpPassthrough?: boolean;
 }
 
 export interface AgyEffectiveGlobalSettings {
@@ -204,6 +210,16 @@ export function readGlobalConfigFileDiagnostics(configPath?: string): {
     if (maxWorkers !== null && maxWorkers > 0) out.swarmMaxWorkers = maxWorkers;
     const swarmWorkspace = normalizeSwarmWorkspace(rec.swarmWorkspace);
     if (swarmWorkspace !== null) out.swarmWorkspace = swarmWorkspace;
+    if (rec.apiPricing !== undefined) {
+      const pricing = parseApiPricingTable(rec.apiPricing);
+      if (Object.keys(pricing.table).length > 0) out.apiPricing = pricing.table;
+    }
+    if (typeof rec.mcpPassthrough === "boolean") {
+      out.mcpPassthrough = rec.mcpPassthrough;
+    } else if (typeof rec.mcpPassthrough === "string") {
+      const b = parseBoolString(rec.mcpPassthrough);
+      if (b !== null) out.mcpPassthrough = b;
+    }
     return { config: out, error: null };
   } catch (err) {
     return { config: {}, error: `invalid JSON (${err instanceof Error ? err.message : String(err)})` };

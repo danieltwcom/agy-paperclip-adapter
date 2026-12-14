@@ -134,6 +134,114 @@ export function parseAgyUsageOutput(stdout: string): AgyQuotaWindow[] {
   return windows;
 }
 
+function classifyUsageGroup(name: string): AgyQuotaBucket | null {
+  if (/claude|gpt/i.test(name)) return "claude_gpt";
+  if (/gemini/i.test(name)) return "gemini";
+  return null;
+}
+
+/**
+ * Parse `agy usage --json` (agy 1.5.22+). The structured data lives under
+ * `command.data.groups[].buckets[]` with `remaining_fraction` (0..1, may be the
+ * integer 1) and an optional `reset_time` (absent for an unused bucket). When
+ * the structured part is missing, the tab-separated `response` text is parsed
+ * instead. Returns null when the output is not usage JSON at all, so callers
+ * can fall back to the text command on older agy versions.
+ */
+export function parseAgyUsageJson(stdout: string): AgyQuotaWindow[] | null {
+  let doc: unknown = null;
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      doc = JSON.parse(trimmed);
+      break;
+    } catch {
+      // keep looking: agy may print a banner before the JSON line
+    }
+  }
+  if (doc === null) {
+    try {
+      doc = JSON.parse(stdout.trim());
+    } catch {
+      return null;
+    }
+  }
+  if (typeof doc !== "object" || doc === null) return null;
+  const rec = doc as Record<string, unknown>;
+  const command = rec.command as Record<string, unknown> | undefined;
+  const data = command?.data as Record<string, unknown> | undefined;
+  const groups = Array.isArray(data?.groups) ? (data!.groups as unknown[]) : null;
+
+  if (groups) {
+    const windows: AgyQuotaWindow[] = [];
+    for (const groupRaw of groups) {
+      if (typeof groupRaw !== "object" || groupRaw === null) continue;
+      const group = groupRaw as Record<string, unknown>;
+      const bucket = classifyUsageGroup(typeof group.name === "string" ? group.name : "");
+      if (!bucket || !Array.isArray(group.buckets)) continue;
+      for (const entryRaw of group.buckets) {
+        if (typeof entryRaw !== "object" || entryRaw === null) continue;
+        const entry = entryRaw as Record<string, unknown>;
+        const label =
+          (typeof entry.name === "string" && entry.name.trim()) ||
+          (typeof entry.window === "string" && entry.window.trim()) ||
+          (typeof entry.id === "string" && entry.id.trim()) ||
+          "Limit";
+        const disabled = entry.disabled === true || entry.enabled === false;
+        const fraction =
+          typeof entry.remaining_fraction === "number" && Number.isFinite(entry.remaining_fraction)
+            ? entry.remaining_fraction
+            : null;
+        const resetRaw = typeof entry.reset_time === "string" ? entry.reset_time.trim() : "";
+        windows.push({
+          bucket,
+          label,
+          remainingPct:
+            disabled || fraction === null
+              ? null
+              : Math.max(0, Math.min(100, Math.round(fraction * 1000) / 10)),
+          disabled,
+          resetAt: resetRaw && Number.isFinite(Date.parse(resetRaw)) ? resetRaw : null,
+        });
+      }
+    }
+    return windows;
+  }
+
+  if (typeof rec.response === "string") return parseAgyUsageOutput(rec.response);
+  return null;
+}
+
+/**
+ * Read account quota windows, preferring `agy usage --json` and falling back to
+ * the text table for agy versions older than 1.5.22.
+ */
+export async function readAgyUsageWindows(opts: {
+  command: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+}): Promise<AgyQuotaWindow[]> {
+  const base = ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"];
+  try {
+    const { stdout } = await execAgyFile(opts.command, [...base, "--json"], {
+      env: opts.env,
+      timeout: opts.timeoutMs,
+      maxBuffer: 1024 * 1024,
+    });
+    const parsed = parseAgyUsageJson(stdout);
+    if (parsed && parsed.length > 0) return parsed;
+  } catch {
+    // Older agy rejects --json; use the text table below.
+  }
+  const { stdout } = await execAgyFile(opts.command, base, {
+    env: opts.env,
+    timeout: opts.timeoutMs,
+    maxBuffer: 1024 * 1024,
+  });
+  return parseAgyUsageOutput(stdout);
+}
+
 /**
  * Collapse parsed windows into a per-bucket quota snapshot.
  * Disabled windows are ignored; any enabled window at 0% marks the bucket exhausted.
@@ -295,12 +403,11 @@ export async function probeAccountUsage(opts: {
 }): Promise<AgyQuotaSnapshot | null> {
   const command = opts.command?.trim() || "agy";
   try {
-    const { stdout } = await execAgyFile(command, ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"], {
+    const windows = await readAgyUsageWindows({
+      command,
       env: withoutGeminiApiKey(opts.env ?? process.env),
-      timeout: opts.timeoutMs ?? USAGE_PROBE_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
+      timeoutMs: opts.timeoutMs ?? USAGE_PROBE_TIMEOUT_MS,
     });
-    const windows = parseAgyUsageOutput(stdout);
     if (windows.length === 0) return null;
     return summarizeQuotaWindows(windows, Date.now());
   } catch {
@@ -373,6 +480,23 @@ export async function checkAccountQuotaBucket(opts: {
 }
 
 /**
+ * Reset time for a quota error seen in run output: a scraped timestamp when it
+ * is in the future and within MAX_SCRAPED_RESET_MS, otherwise now + the default
+ * 15-minute cooldown.
+ */
+export function resolveResetFromRunOutput(
+  stdout: string | null | undefined,
+  stderr: string | null | undefined,
+  now = Date.now(),
+): string {
+  const scraped = extractResetTimestampFromText(stderr, extractAgyDiagnosticText(stdout));
+  const scrapedMs = scraped ? Date.parse(scraped) : Number.NaN;
+  return scraped && Number.isFinite(scrapedMs) && scrapedMs > now && scrapedMs - now <= MAX_SCRAPED_RESET_MS
+    ? scraped
+    : new Date(now + DEFAULT_REACTIVE_COOLDOWN_MS).toISOString();
+}
+
+/**
  * Record a reactive quota exhaustion observed during a Google-account run.
  * Refreshes `agy usage` once (best-effort) to capture the authoritative reset
  * timestamp; falls back to an extracted timestamp or a 15-minute cooldown.
@@ -400,12 +524,7 @@ export async function recordRuntimeQuotaExhaustion(opts: {
   if (probedBucket?.exhausted && probedBucket.resetAt) {
     resetAt = probedBucket.resetAt;
   } else {
-    const scraped = extractResetTimestampFromText(opts.stderr, extractAgyDiagnosticText(opts.stdout));
-    const scrapedMs = scraped ? Date.parse(scraped) : Number.NaN;
-    resetAt =
-      scraped && Number.isFinite(scrapedMs) && scrapedMs > now && scrapedMs - now <= MAX_SCRAPED_RESET_MS
-        ? scraped
-        : new Date(now + DEFAULT_REACTIVE_COOLDOWN_MS).toISOString();
+    resetAt = resolveResetFromRunOutput(opts.stdout, opts.stderr, now);
   }
 
   const state: AgyBucketQuotaState = {
@@ -453,12 +572,11 @@ export async function getAgyQuotaWindows(opts?: {
 }): Promise<ProviderQuotaResult> {
   const command = opts?.command?.trim() || process.env.AGY_COMMAND?.trim() || "agy";
   try {
-    const { stdout } = await execAgyFile(command, ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"], {
+    const parsed = await readAgyUsageWindows({
+      command,
       env: withoutGeminiApiKey(opts?.env ?? process.env),
-      timeout: USAGE_PROBE_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
+      timeoutMs: USAGE_PROBE_TIMEOUT_MS,
     });
-    const parsed = parseAgyUsageOutput(stdout);
     const windows: QuotaWindow[] = parsed
       .filter((w) => !w.disabled && w.remainingPct !== null)
       .map((w) => ({

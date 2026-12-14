@@ -67,6 +67,10 @@ import {
   parseAgyJsonl,
   type AgyParsedStream,
 } from "./parse.js";
+import { createRunCanceller } from "./cancel.js";
+import { estimateApiCost, parseApiPricingTable } from "./cost.js";
+import { readGlobalConfigFile } from "./global-config.js";
+import { prepareRunMcpConfig, readRuntimeMcpServers, type RunMcpConfigLease } from "./mcp.js";
 import { buildAgyPrompt } from "./prompt.js";
 import {
   addUsage,
@@ -80,15 +84,53 @@ import {
   checkAccountQuotaBucket,
   classifyQuotaBucket,
   recordRuntimeQuotaExhaustion,
+  resolveResetFromRunOutput,
 } from "./quota.js";
 import { sessionCodec } from "./session.js";
 import { describeRunSkillSync, resolveAgySkillRoot, syncSkillsForRun } from "./skills.js";
 
 const DEFAULT_TIMEOUT_SEC = 3600;
 const DEFAULT_GRACE_SEC = 15;
+/** Minimum gap between streamed usage checkpoints while agy is running. */
+const USAGE_CHECKPOINT_INTERVAL_MS = 10_000;
+
+interface RunLeases {
+  mcp: RunMcpConfigLease | null;
+  dispose: Array<() => void>;
+}
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
-  const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn } = ctx;
+  // Run-scoped files (the MCP config holds bearer tokens) are removed however
+  // the run ends, including when it throws.
+  const leases: RunLeases = { mcp: null, dispose: [] };
+  try {
+    return await executeRun(ctx, leases);
+  } finally {
+    for (const dispose of leases.dispose) dispose();
+    await leases.mcp?.cleanup();
+  }
+}
+
+async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Promise<AdapterExecutionResult> {
+  const { runId, agent, runtime, config, context, onLog, onMeta } = ctx;
+
+  /**
+   * Structured runtime event for the Paperclip run view. The same text is
+   * always logged too, so hosts without onEvent lose nothing.
+   */
+  const emitEvent = async (
+    eventType: string,
+    level: "info" | "warn" | "error",
+    message: string,
+    payload?: Record<string, unknown>,
+  ): Promise<void> => {
+    if (!ctx.onEvent) return;
+    try {
+      await ctx.onEvent({ eventType, stream: "system", level, message, ...(payload ? { payload } : {}) });
+    } catch {
+      // Events are advisory; never fail a run on them.
+    }
+  };
 
   const executionTarget = readAdapterExecutionTarget({
     executionTarget: ctx.executionTarget,
@@ -146,6 +188,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
       for (const warning of runSync.warnings) {
         await onLog("stdout", `[paperclip] skill sync: ${warning}\n`);
+        await emitEvent("agy.skills.sync_warning", "warn", warning);
       }
     } catch (err) {
       await onLog(
@@ -185,6 +228,58 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     agentHome: asString(workspaceContext.agentHome, ""),
   });
   applyConfiguredEnv(env, config);
+
+  // ── Operator settings that live only in ~/.agy-paperclip/config.json ──────
+  const globalFile = readGlobalConfigFile();
+  const apiPricing = {
+    ...(globalFile.apiPricing ?? {}),
+    ...parseApiPricingTable(config.apiPricing).table,
+  };
+  const mcpPassthrough = asBoolean(config.mcpPassthrough, globalFile.mcpPassthrough ?? true);
+
+  // ── Paperclip runtime MCP servers ─────────────────────────────────────────
+  const runtimeMcpServers = mcpPassthrough ? readRuntimeMcpServers(ctx.runtimeMcp) : [];
+  // Paperclip's own run-scoped control tools (connections search/request) are
+  // delivered as one more MCP server when the host provides them.
+  const runtimeTools = mcpPassthrough && !executionTargetIsRemote ? ctx.runtimeTools : undefined;
+  if (runtimeTools && /^https?:\/\//i.test(runtimeTools.mcpEndpoint ?? "")) {
+    runtimeMcpServers.push({
+      name: "paperclip",
+      url: runtimeTools.mcpEndpoint,
+      token: runtimeTools.bearerToken ?? "",
+    });
+  }
+  let mcpLease: RunMcpConfigLease | null = null;
+  if (runtimeMcpServers.length > 0 && executionTargetIsRemote) {
+    await onLog(
+      "stdout",
+      `[paperclip] ${runtimeMcpServers.length} Paperclip MCP server(s) are not passed to remote execution targets.\n`,
+    );
+  } else if (runtimeMcpServers.length > 0) {
+    try {
+      mcpLease = await prepareRunMcpConfig({ runId, servers: runtimeMcpServers });
+      if (mcpLease) {
+        await onLog(
+          "stdout",
+          `[paperclip] Passing ${mcpLease.serverNames.length} Paperclip MCP server(s) to agy: ${mcpLease.serverNames.join(", ")}.\n`,
+        );
+        await emitEvent("agy.mcp.passthrough", "info", `MCP servers: ${mcpLease.serverNames.join(", ")}`, {
+          servers: mcpLease.serverNames,
+        });
+      }
+    } catch (err) {
+      await onLog(
+        "stdout",
+        `[paperclip] Could not write the MCP config for this run; continuing without Paperclip MCP servers: ${
+          err instanceof Error ? err.message : String(err)
+        }\n`,
+      );
+    }
+  }
+  leases.mcp = mcpLease;
+  const mcpAddDir = mcpLease?.addDir ?? null;
+  const runtimeToolsGuidance =
+    mcpLease && runtimeTools && typeof runtimeTools.guidance === "string" ? runtimeTools.guidance : null;
 
   // ── Orthogonal auth, fallback, low-cost, and live CLI capability sync ─────
   const hostEnv = executionTargetIsRemote ? {} : process.env;
@@ -255,6 +350,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const initialModelChoice = await resolveModelForMode(initialAuthMode);
   if (proactiveFallbackReason) {
+    await emitEvent("agy.quota.fallback", "warn", `${proactiveFallbackReason}; using the Gemini API key.`, {
+      trigger: "proactive",
+      bucket: quotaBucket,
+      model: initialModelChoice.model,
+    });
     await onLog(
       "stdout",
       `[paperclip] ${proactiveFallbackReason}; routing run directly to Gemini API key fallback` +
@@ -325,6 +425,25 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // Windows host gets the PowerShell recipe.
   const promptShell: "posix" | "powershell" =
     !executionTargetIsRemote && process.platform === "win32" ? "powershell" : "posix";
+
+  // Paperclip builds the fresh-session handoff lazily; ask for it only when an
+  // attempt really starts a new conversation and the wake carries none.
+  let freshHandoffPromise: Promise<string | null> | null = null;
+  const getFreshHandoff = (): Promise<string | null> => {
+    if (asString(context.paperclipSessionHandoffMarkdown, "").trim()) return Promise.resolve(null);
+    const fetchHandoff = ctx.getFreshSessionHandoff;
+    if (typeof fetchHandoff !== "function") return Promise.resolve(null);
+    if (!freshHandoffPromise) {
+      freshHandoffPromise = fetchHandoff().catch(async (err: unknown) => {
+        await onLog(
+          "stdout",
+          `[paperclip] Could not load the fresh-session handoff: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+        return null;
+      });
+    }
+    return freshHandoffPromise;
+  };
   const initialBuilt = await buildAgyPrompt({
     config,
     context,
@@ -335,6 +454,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     onLog,
     shell: promptShell,
     previousInstructionsHash: conversationId ? storedInstructionsHash || null : null,
+    freshSessionHandoff: conversationId ? null : await getFreshHandoff(),
+    runtimeToolsGuidance,
     swarm: {
       mode: prefs.swarmMode,
       workerModel: prefs.swarmWorkerModel,
@@ -343,6 +464,46 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       alreadyInSwarm: Boolean(conversationId && storedSwarmActive),
     },
   });
+
+  // ── Cancellation (hosts that pass ctx.signal) ─────────────────────────────
+  const canceller = createRunCanceller({
+    signal: executionTargetIsRemote ? null : ctx.signal,
+    graceSec,
+    hostOnSpawn: ctx.onSpawn,
+    onCancel: () => {
+      void onLog("stdout", "[paperclip] Run cancelled by operator; stopping agy.\n");
+    },
+  });
+  leases.dispose.push(() => canceller.dispose());
+  if (ctx.signal && !executionTargetIsRemote && typeof ctx.onCancellationReady === "function") {
+    await ctx.onCancellationReady();
+  }
+
+  // ── Usage checkpoints (hosts that pass ctx.onUsage) ───────────────────────
+  let attemptSeq = 0;
+  const reportUsage = async (
+    attemptId: string,
+    usage: AdapterExecutionResult["usage"],
+    attemptAuthMode: AgyAuthMode,
+    attemptModel: string,
+    complete: boolean,
+  ): Promise<void> => {
+    if (!ctx.onUsage || !usage) return;
+    try {
+      await ctx.onUsage({
+        attemptId,
+        usage,
+        usageBasis: "per_run",
+        provider: inferModelProvider(attemptModel || "gemini"),
+        biller: "google",
+        model: attemptModel && attemptModel !== DEFAULT_AGY_MODEL ? attemptModel : null,
+        billingType: attemptAuthMode === "gemini" ? "api" : "subscription",
+        complete,
+      });
+    } catch {
+      // Checkpoints are advisory; the final result stays authoritative.
+    }
+  };
 
   const runAttempt = async (
     resumeConversationId: string | null,
@@ -432,6 +593,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           sandbox,
           timeoutSec,
           skillsAddDir,
+          mcpAddDir,
           useStdin: true,
           authMode: attemptAuthMode,
         }),
@@ -456,6 +618,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         validModes: cliCaps?.modes,
         cwd: effectiveExecutionCwd,
         skillsAddDir,
+        mcpAddDir,
         sandbox,
         disableSlashCommands: effectiveDisableSlashCommands,
         agyAgent,
@@ -480,21 +643,40 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
       }
 
+      attemptSeq += 1;
+      const attemptId = `${runId}:${attemptSeq}`;
+      let streamedStdout = "";
+      let lastCheckpointAt = Date.now();
+      const attemptOnLog = ctx.onUsage
+        ? async (stream: "stdout" | "stderr", chunk: string) => {
+            await onLog(stream, chunk);
+            if (stream !== "stdout") return;
+            streamedStdout += chunk;
+            if (Date.now() - lastCheckpointAt < USAGE_CHECKPOINT_INTERVAL_MS) return;
+            lastCheckpointAt = Date.now();
+            await reportUsage(attemptId, parseAgyJsonl(streamedStdout).usage, attemptAuthMode, attemptModel, false);
+          }
+        : onLog;
+
       const proc = await runAdapterExecutionTargetProcess(runId, executionTarget, command, args, {
         cwd,
         env: attemptEnv,
         stdin: stdinPayload,
         timeoutSec,
         graceSec,
-        onSpawn,
-        onLog,
+        onSpawn: canceller.onSpawn,
+        onLog: attemptOnLog,
         onRuntimeProgress: ctx.onRuntimeProgress,
       });
+      canceller.clearProcess();
+
+      const parsedAttempt = parseAgyJsonl(proc.stdout);
+      await reportUsage(attemptId, parsedAttempt.usage, attemptAuthMode, attemptModel, true);
 
       const statsSnapshot: GeminiProxyStats | null = proxyLease ? { ...proxyLease.stats } : null;
       return {
         proc,
-        parsed: parseAgyJsonl(proc.stdout),
+        parsed: parsedAttempt,
         authMode: attemptAuthMode,
         model: attemptModel,
         proxyStats: statsSnapshot,
@@ -584,6 +766,39 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const billingType = attempt.authMode === "gemini" ? ("api" as const) : ("subscription" as const);
     const serviceTier = resolveReportedServiceTier(attempt.authMode, attempt.proxyStats);
     const pricingContext = serviceTier ? { serviceTier } : undefined;
+    const costEstimate =
+      attempt.authMode === "gemini"
+        ? estimateApiCost({ usage, model: attempt.model, table: apiPricing, serviceTier })
+        : null;
+    const costFields = costEstimate
+      ? {
+          costUsd: costEstimate.costUsd,
+          costStatus: costEstimate.costStatus,
+          pricingProvenance: costEstimate.pricingProvenance,
+        }
+      : {};
+
+    if (canceller.cancelled) {
+      return {
+        exitCode: proc.exitCode,
+        signal: proc.signal,
+        timedOut: false,
+        errorMessage: "Cancelled by operator",
+        errorCode: "cancelled",
+        usage,
+        usageBasis: "per_run",
+        sessionId: resolvedConversationId,
+        sessionParams,
+        sessionDisplayId: resolvedConversationId,
+        provider,
+        biller: "google",
+        model: resolvedModel,
+        billingType,
+        ...(pricingContext ? { pricingContext } : {}),
+        ...costFields,
+        resultJson: buildResultJson(parsed, proc.stdout, proc.stderr, previousAttempts),
+      };
+    }
 
     if (proc.timedOut) {
       return {
@@ -603,6 +818,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         model: resolvedModel,
         billingType,
         ...(pricingContext ? { pricingContext } : {}),
+        ...costFields,
         resultJson: buildResultJson(parsed, proc.stdout, proc.stderr, previousAttempts),
       };
     }
@@ -636,6 +852,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       model: resolvedModel,
       billingType,
       ...(pricingContext ? { pricingContext } : {}),
+      ...costFields,
+      ...(failed && quotaExhausted && quotaRetryNotBefore ? { retryNotBefore: quotaRetryNotBefore } : {}),
       resultJson: buildResultJson(parsed, proc.stdout, proc.stderr, previousAttempts),
       summary: parsed.summary,
       clearSession: failed && resolvedConversationId === null && storedConversationId.length > 0,
@@ -679,6 +897,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         conversationId: null,
         onLog,
         shell: promptShell,
+        freshSessionHandoff: await getFreshHandoff(),
+        runtimeToolsGuidance,
         swarm: {
           mode: prefs.swarmMode,
           workerModel: prefs.swarmWorkerModel,
@@ -691,8 +911,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     return freshBuiltCache;
   };
 
+  let quotaRetryNotBefore: string | null = null;
+
   if (
     conversationId &&
+    !canceller.cancelled &&
     !latest.proc.timedOut &&
     (latest.proc.exitCode ?? 0) !== 0 &&
     isAgySessionUnrecoverableError(latest.proc.stdout, latest.proc.stderr)
@@ -716,18 +939,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   if (
     latest.authMode === "account" &&
+    !canceller.cancelled &&
     !latest.proc.timedOut &&
     isAttemptFailed(latest) &&
     latestQuotaExhausted
   ) {
+    // The reset time comes from `agy usage` when it runs here, otherwise from
+    // the run output (or a 15-minute cooldown). Remote targets have their own
+    // agy account, so the local quota cache is left alone for them.
+    const recorded = executionTargetIsRemote
+      ? { reason: null, resetAt: resolveResetFromRunOutput(latest.proc.stdout, latest.proc.stderr) }
+      : await recordRuntimeQuotaExhaustion({
+          bucket: quotaBucket,
+          command,
+          env: { ...process.env, ...env },
+          stdout: latest.proc.stdout,
+          stderr: latest.proc.stderr,
+        });
     if (fallbackAllowed) {
-      const recorded = await recordRuntimeQuotaExhaustion({
-        bucket: quotaBucket,
-        command,
-        env: { ...process.env, ...env },
-        stdout: latest.proc.stdout,
-        stderr: latest.proc.stderr,
-      });
+      await emitEvent(
+        "agy.quota.fallback",
+        "warn",
+        `${recorded.reason ?? "Google account quota exhausted"}; retrying on the Gemini API key.`,
+        { trigger: "reactive", bucket: quotaBucket, resetAt: recorded.resetAt },
+      );
       const fallbackChoice = await resolveModelForMode("gemini");
       await onLog(
         "stdout",
@@ -740,18 +975,27 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       didRetry = true;
       recordPrevious(latest, "account_quota_exhausted", "gemini");
       latest = await runAttempt(null, "gemini", fallbackChoice.model, await getFreshBuilt());
-    } else if (!prefs.fallbackToGeminiApiKey) {
-      await onLog(
-        "stdout",
-        "[paperclip] Google account quota exhausted and Gemini API key fallback is disabled. " +
-          'Opt in per-agent ("Fallback to Gemini API key on quota exhaustion") or globally via ' +
-          "AGY_FALLBACK_TO_GEMINI_API_KEY=true in ~/.paperclip/instances/default/.env or ~/.agy-paperclip/config.json.\n",
+    } else {
+      quotaRetryNotBefore = recorded.resetAt;
+      await emitEvent(
+        "agy.quota.exhausted",
+        "error",
+        `Google account quota exhausted; Paperclip can retry after ${recorded.resetAt ?? "the reset"}.`,
+        { bucket: quotaBucket, resetAt: recorded.resetAt },
       );
-    } else if (!hasGeminiApiKey) {
-      await onLog(
-        "stdout",
-        "[paperclip] Google account quota exhausted and fallback is enabled, but GEMINI_API_KEY is not set in agent config/Secrets or host env.\n",
-      );
+      if (!prefs.fallbackToGeminiApiKey) {
+        await onLog(
+          "stdout",
+          "[paperclip] Google account quota exhausted and Gemini API key fallback is disabled. " +
+            'Opt in per-agent ("Fallback to Gemini API key on quota exhaustion") or globally via ' +
+            "AGY_FALLBACK_TO_GEMINI_API_KEY=true in ~/.paperclip/instances/default/.env or ~/.agy-paperclip/config.json.\n",
+        );
+      } else if (!hasGeminiApiKey) {
+        await onLog(
+          "stdout",
+          "[paperclip] Google account quota exhausted and fallback is enabled, but GEMINI_API_KEY is not set in agent config/Secrets or host env.\n",
+        );
+      }
     }
   }
 

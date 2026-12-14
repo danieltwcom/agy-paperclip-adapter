@@ -21,6 +21,7 @@ import { execute } from "./execute.js";
 import {
   DEFAULT_AGY_MODEL,
   defaultAgyCommand,
+  detectAgyModel,
   listAgyModels,
   modelProfiles,
   models,
@@ -71,7 +72,14 @@ export function createServerAdapter(): ServerAdapterModule {
     listModels: () => listAgyModels(),
     refreshModels: () => refreshAgyModels(),
     getQuotaWindows: () => getAgyQuotaWindows(),
+    // Paperclip SDKs up to 2026.8xx read model profiles; 2026.12+ dropped them
+    // and ignores these two keys, so they are kept only for older hosts.
     modelProfiles,
+    listModelProfiles: async () => {
+      await listAgyModels().catch(() => undefined);
+      return modelProfiles;
+    },
+    detectModel: () => detectAgyModel(),
     getConfigSchema: async () => {
       const mod = await import(
         new URL(`./config-schema.js?v=${reloadToken}`, import.meta.url).href
@@ -83,6 +91,10 @@ export function createServerAdapter(): ServerAdapterModule {
     listSkills,
     syncSkills,
     supportsLocalAgentJwt: true,
+    // Paperclip's run-scoped control tools arrive as an MCP server in the
+    // run's .agents/mcp_config.json (verified against agy 1.5.30: a headless
+    // run loads that file from any --add-dir root and sends its headers).
+    runtimeToolDelivery: "native_mcp",
     supportsInstructionsBundle: true,
     instructionsPathKey: "instructionsFilePath",
     requiresMaterializedRuntimeSkills: true,
@@ -246,3 +258,29 @@ export type {
   BuildPromptInput,
   BuiltPrompt,
 } from "./prompt.js";
+export {
+  parseAgyUsageJson,
+  readAgyUsageWindows,
+  resolveResetFromRunOutput,
+} from "./quota.js";
+export {
+  DISCOUNTED_SERVICE_TIERS,
+  estimateApiCost,
+  parseApiPricingTable,
+  resolveApiRate,
+} from "./cost.js";
+export type { AgyApiPricingTable, AgyApiRate, AgyCostEstimate } from "./cost.js";
+export {
+  buildAgyMcpConfig,
+  defaultMcpRunsRoot,
+  prepareRunMcpConfig,
+  readRuntimeMcpServers,
+  sanitizeMcpServerName,
+  STALE_MCP_RUN_DIR_MS,
+} from "./mcp.js";
+export type { AgyMcpConfig, PaperclipMcpServer, RunMcpConfigLease } from "./mcp.js";
+export { createRunCanceller } from "./cancel.js";
+export type { KillOps, RunCanceller, SpawnMeta } from "./cancel.js";
+export { agyDisplayNameToModelId, defaultAgySettingsPath, detectAgyModel } from "./models.js";
+export { probeAgyLoginStatus } from "./test-environment.js";
+export type { AgyLoginStatus } from "./test-environment.js";
