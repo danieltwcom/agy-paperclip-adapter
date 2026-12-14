@@ -18,9 +18,28 @@
 
 import { execFile, type ExecFileOptions } from "node:child_process";
 import path from "node:path";
-import { promisify } from "node:util";
 
-const execFileAsync = promisify(execFile);
+/**
+ * execFile that closes the child's stdin immediately. Probes never send input,
+ * and a child that reads stdin (as some shims and wrappers do) would otherwise
+ * block until the timeout kills it.
+ */
+function execFileAsync(
+  file: string,
+  args: string[],
+  options: ExecFileOptions,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(file, args, { ...options, encoding: "utf8" }, (err, stdout, stderr) => {
+      if (err) {
+        reject(Object.assign(err, { stdout, stderr }));
+        return;
+      }
+      resolve({ stdout: String(stdout), stderr: String(stderr) });
+    });
+    child.stdin?.end();
+  });
+}
 
 export interface ExecAgyOptions {
   env?: NodeJS.ProcessEnv;

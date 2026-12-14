@@ -505,6 +505,13 @@ test("execute() handles Swarm always + disableSlashCommands override, resume wit
       tmpDir,
       `
 import fs from "node:fs";
+// Ignore the adapter's own capability/catalog/quota probes; only capture runs.
+{
+  const probeArgs = process.argv.slice(2);
+  if (probeArgs.includes("--version") || probeArgs.includes("--help") || probeArgs.at(-1) === "models" || probeArgs.at(-1) === "usage") {
+    process.exit(0);
+  }
+}
 const capturePath = ${JSON.stringify(capturePath)};
 const args = process.argv.slice(2);
 const stdinText = fs.readFileSync(0, "utf8");
