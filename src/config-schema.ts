@@ -16,6 +16,8 @@ import {
   DEFAULT_BATCH_TURN_TIMEOUT_SEC,
   formatAuthModeLabel,
   formatLowCostModeLabel,
+  formatSwarmModeLabel,
+  formatSwarmWorkspaceLabel,
   resolveEffectiveGlobalSettings,
 } from "./global-config.js";
 import { DEFAULT_AGY_MODEL, discoverAgyModelCatalog } from "./models.js";
@@ -187,6 +189,65 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         default: false,
         hint: "Passes agy --disable-slash-commands. Enable when Paperclip prompt text should never be treated as an agy command.",
         group: "Runtime",
+      },
+      {
+        key: "swarmMode",
+        label: "Swarm orchestration (/swarm)",
+        type: "select",
+        options: [
+          {
+            label: `Use global default (Currently: ${formatSwarmModeLabel(globalDefaults.swarmMode)})`,
+            value: "",
+          },
+          { label: "Off — single-agent execution", value: "off" },
+          {
+            label: "On demand — activate /swarm when task or wake message invokes /swarm",
+            value: "on_demand",
+          },
+          {
+            label: "Always — start new sessions as an agy /swarm coordinator",
+            value: "always",
+          },
+        ],
+        default: "",
+        hint:
+          "Enables agy native /swarm (coordinator + parallel workers on a shared board). " +
+          "Set globally via AGY_SWARM_MODE=off|on_demand|always or ~/.agy-paperclip/config.json.",
+        group: "Swarm",
+      },
+      {
+        key: "swarmWorkerModel",
+        label: "Default swarm worker model",
+        type: "combobox",
+        options: [{ label: "Coordinator default (same model)", value: "" }, ...modelOptions],
+        default: "",
+        hint:
+          "Optional model constraint passed to the swarm coordinator for worker agents (e.g. a fast Flash/Hydrogen tier while the coordinator uses Orchestrator).",
+        group: "Swarm",
+      },
+      {
+        key: "swarmMaxWorkers",
+        label: "Max parallel swarm workers",
+        type: "number",
+        hint: "Optional soft cap on concurrent workers the swarm coordinator should spawn (leave blank for coordinator default).",
+        group: "Swarm",
+      },
+      {
+        key: "swarmWorkspace",
+        label: "Swarm worker workspace isolation",
+        type: "select",
+        options: [
+          {
+            label: `Use global default (Currently: ${formatSwarmWorkspaceLabel(globalDefaults.swarmWorkspace)})`,
+            value: "",
+          },
+          { label: "Shared workspace (inherit)", value: "inherit" },
+          { label: "Per-worker working copy (share)", value: "share" },
+          { label: "Isolated git clone (branch)", value: "branch" },
+        ],
+        default: "",
+        hint: "Default workspace mode instructed to the swarm coordinator when spawning editing workers.",
+        group: "Swarm",
       },
       {
         key: "skillsScope",

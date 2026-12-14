@@ -29,6 +29,10 @@ Core fields:
 - bootstrapPromptTemplate (string, optional): extra prompt text injected only on the first run of a conversation
 - sandbox (boolean, optional): pass agy --sandbox (default false — Paperclip owns the execution boundary)
 - disableSlashCommands (boolean, optional): pass agy --disable-slash-commands
+- swarmMode (string, optional): "" (inherit global default, built-in "off"), "off", "on_demand" (activate /swarm when wake payload or context invokes /swarm), or "always" (start new sessions as an agy /swarm coordinator)
+- swarmWorkerModel (string, optional): optional model id hint passed to the swarm coordinator for spawned worker agents
+- swarmMaxWorkers (number, optional): optional soft cap on concurrent workers spawned by the swarm coordinator
+- swarmWorkspace (string, optional): "" (coordinator decides), "inherit" (shared workspace), "share" (per-worker working copy), or "branch" (isolated git clone)
 - extraArgs (string[] | string, optional): additional agy arguments
 - env (object | string, optional): KEY=VALUE environment variables or Paperclip secret bindings
 - skillsScope (string, optional): "agent" (default) or "global"
@@ -48,6 +52,10 @@ Global configuration (shared across all agents without per-agent edits):
   - \`AGY_BATCH_TURN_TIMEOUT_SEC=1800\`
   - \`AGY_BATCH_COALESCE_MS=2000\`
   - \`AGY_FLEX_MAX_RETRIES=5\`
+  - \`AGY_SWARM_MODE=off|on_demand|always\` (default: \`off\`)
+  - \`AGY_SWARM_WORKER_MODEL=<model-id>\`
+  - \`AGY_SWARM_MAX_WORKERS=<positive-integer>\`
+  - \`AGY_SWARM_WORKSPACE=inherit|share|branch\`
 - Or hot-reloaded file \`~/.agy-paperclip/config.json\` (no Paperclip restart required):
   \`{ "fallbackToGeminiApiKey": true, "lowCostMode": "auto" }\`
 - Precedence: Per-agent UI setting > Environment variable > \`~/.agy-paperclip/config.json\` > built-in default.

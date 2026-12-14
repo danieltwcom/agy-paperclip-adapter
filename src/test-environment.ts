@@ -15,7 +15,7 @@ import type {
   AdapterEnvironmentTestResult,
   AdapterEnvironmentTestStatus,
 } from "@paperclipai/adapter-utils";
-import { asNumber, asString } from "@paperclipai/adapter-utils/server-utils";
+import { asBoolean, asNumber, asString } from "@paperclipai/adapter-utils/server-utils";
 
 import { getAgyCliCapabilities, stripEffortSuffix } from "./cli-capabilities.js";
 import {
@@ -28,7 +28,11 @@ import {
   resolveGeminiApiKey,
 } from "./config-env.js";
 import { ADAPTER_TYPE, AGY_INSTALL_HINT } from "./constants.js";
-import { formatAuthModeLabel, formatLowCostModeLabel } from "./global-config.js";
+import {
+  formatAuthModeLabel,
+  formatLowCostModeLabel,
+  formatSwarmModeLabel,
+} from "./global-config.js";
 import {
   discoverAgyModelCatalog,
   parseAgyModelsOutput,
@@ -125,8 +129,28 @@ export async function testEnvironment(
       message:
         `Auth: ${formatAuthModeLabel(prefs.authMethod)} | ` +
         `API fallback: ${prefs.fallbackToGeminiApiKey ? "Enabled" : "Disabled"} | ` +
-        `Low-cost mode: ${formatLowCostModeLabel(prefs.lowCostMode)}.`,
+        `Low-cost mode: ${formatLowCostModeLabel(prefs.lowCostMode)} | ` +
+        `Swarm: ${formatSwarmModeLabel(prefs.swarmMode)}.`,
     });
+
+    if (prefs.swarmMode !== "off" && asBoolean(ctx.config.disableSlashCommands, false)) {
+      checks.push({
+        code: "agy_swarm_slash_commands_disabled",
+        level: "warn",
+        message:
+          "Disable slash commands is enabled, which would normally block /swarm; the adapter automatically suppresses --disable-slash-commands on Swarm activation turns.",
+        hint: "Turn off Disable slash commands in the agent config unless required for non-Swarm turns.",
+      });
+    }
+
+    if (prefs.swarmMode === "always" && timeoutSec > 0 && timeoutSec < 600) {
+      checks.push({
+        code: "agy_swarm_short_timeout",
+        level: "warn",
+        message: `Run timeout (${timeoutSec}s) is short for multi-worker Antigravity Swarm coordination.`,
+        hint: "Consider setting Run timeout >= 1800s so swarm workers and verifiers can finish before Paperclip aborts the coordinator.",
+      });
+    }
 
     const catalog = await discoverAgyModelCatalog({
       command,

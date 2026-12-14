@@ -26,6 +26,8 @@ import path from "node:path";
 
 export type AgyAuthMode = "account" | "gemini";
 export type AgyLowCostMode = "off" | "auto" | "flex" | "batch";
+export type AgySwarmMode = "off" | "on_demand" | "always";
+export type AgySwarmWorkspace = "" | "inherit" | "share" | "branch";
 
 export interface AgyGlobalConfigFile {
   authMethod?: AgyAuthMode;
@@ -35,6 +37,10 @@ export interface AgyGlobalConfigFile {
   batchTurnTimeoutSec?: number;
   batchCoalesceMs?: number;
   flexMaxRetries?: number;
+  swarmMode?: AgySwarmMode;
+  swarmWorkerModel?: string;
+  swarmMaxWorkers?: number;
+  swarmWorkspace?: AgySwarmWorkspace;
 }
 
 export interface AgyEffectiveGlobalSettings {
@@ -45,10 +51,15 @@ export interface AgyEffectiveGlobalSettings {
   batchTurnTimeoutSec: number;
   batchCoalesceMs: number;
   flexMaxRetries: number;
+  swarmMode: AgySwarmMode;
+  swarmWorkerModel: string;
+  swarmMaxWorkers: number | null;
+  swarmWorkspace: AgySwarmWorkspace;
   sources: {
     authMethod: "env" | "file" | "default";
     fallbackToGeminiApiKey: "env" | "file" | "default";
     lowCostMode: "env" | "file" | "default";
+    swarmMode: "env" | "file" | "default";
   };
 }
 
@@ -89,6 +100,28 @@ export function normalizeLowCostMode(raw: unknown): AgyLowCostMode | null {
   if (val === "auto") return "auto";
   if (val === "flex") return "flex";
   if (val === "batch") return "batch";
+  return null;
+}
+
+export function normalizeSwarmMode(raw: unknown): AgySwarmMode | null {
+  if (typeof raw === "boolean") {
+    return raw ? "always" : "off";
+  }
+  if (typeof raw !== "string") return null;
+  const val = raw.trim().toLowerCase();
+  if (val === "off" || val === "disabled" || val === "none" || val === "false") return "off";
+  if (val === "on_demand" || val === "ondemand" || val === "auto" || val === "trigger") {
+    return "on_demand";
+  }
+  if (val === "always" || val === "on" || val === "true" || val === "enabled") return "always";
+  return null;
+}
+
+export function normalizeSwarmWorkspace(raw: unknown): AgySwarmWorkspace | null {
+  if (typeof raw !== "string") return null;
+  const val = raw.trim().toLowerCase();
+  if (val === "inherit" || val === "share" || val === "branch") return val;
+  if (val === "default" || val === "auto") return "";
   return null;
 }
 
@@ -141,6 +174,15 @@ export function readGlobalConfigFile(configPath?: string): AgyGlobalConfigFile {
     if (coalesce !== null) out.batchCoalesceMs = coalesce;
     const retries = parseNonNegativeInt(rec.flexMaxRetries);
     if (retries !== null) out.flexMaxRetries = retries;
+    const swarmMode = normalizeSwarmMode(rec.swarmMode);
+    if (swarmMode) out.swarmMode = swarmMode;
+    if (typeof rec.swarmWorkerModel === "string" && rec.swarmWorkerModel.trim().length > 0) {
+      out.swarmWorkerModel = rec.swarmWorkerModel.trim();
+    }
+    const maxWorkers = parseNonNegativeInt(rec.swarmMaxWorkers);
+    if (maxWorkers !== null && maxWorkers > 0) out.swarmMaxWorkers = maxWorkers;
+    const swarmWorkspace = normalizeSwarmWorkspace(rec.swarmWorkspace);
+    if (swarmWorkspace !== null) out.swarmWorkspace = swarmWorkspace;
     return out;
   } catch {
     return {};
@@ -222,6 +264,29 @@ export function resolveEffectiveGlobalSettings(opts?: {
     fileCfg.flexMaxRetries ??
     DEFAULT_FLEX_MAX_RETRIES;
 
+  // 4. Swarm settings (default: swarmMode "off")
+  const envSwarmMode = normalizeSwarmMode(readEnv("AGY_SWARM_MODE"));
+  let swarmMode: AgySwarmMode = "off";
+  let swarmSource: "env" | "file" | "default" = "default";
+  if (envSwarmMode) {
+    swarmMode = envSwarmMode;
+    swarmSource = "env";
+  } else if (fileCfg.swarmMode) {
+    swarmMode = fileCfg.swarmMode;
+    swarmSource = "file";
+  }
+
+  const swarmWorkerModel = (readEnv("AGY_SWARM_WORKER_MODEL") ?? fileCfg.swarmWorkerModel ?? "").trim();
+  const parsedEnvMaxWorkers = parseNonNegativeInt(readEnv("AGY_SWARM_MAX_WORKERS"));
+  const swarmMaxWorkers =
+    parsedEnvMaxWorkers !== null && parsedEnvMaxWorkers > 0
+      ? parsedEnvMaxWorkers
+      : fileCfg.swarmMaxWorkers ?? null;
+  const swarmWorkspace =
+    normalizeSwarmWorkspace(readEnv("AGY_SWARM_WORKSPACE")) ??
+    fileCfg.swarmWorkspace ??
+    "";
+
   return {
     authMethod,
     fallbackToGeminiApiKey,
@@ -230,10 +295,15 @@ export function resolveEffectiveGlobalSettings(opts?: {
     batchTurnTimeoutSec,
     batchCoalesceMs,
     flexMaxRetries,
+    swarmMode,
+    swarmWorkerModel,
+    swarmMaxWorkers,
+    swarmWorkspace,
     sources: {
       authMethod: authSource,
       fallbackToGeminiApiKey: fallbackSource,
       lowCostMode: lowCostSource,
+      swarmMode: swarmSource,
     },
   };
 }
@@ -253,4 +323,28 @@ export function formatLowCostModeLabel(mode: AgyLowCostMode): string {
 
 export function formatAuthModeLabel(mode: AgyAuthMode): string {
   return mode === "gemini" ? "Gemini API key" : "Google account";
+}
+
+export function formatSwarmModeLabel(mode: AgySwarmMode): string {
+  switch (mode) {
+    case "always":
+      return "Always";
+    case "on_demand":
+      return "On demand (/swarm)";
+    default:
+      return "Off";
+  }
+}
+
+export function formatSwarmWorkspaceLabel(workspace: AgySwarmWorkspace): string {
+  switch (workspace) {
+    case "inherit":
+      return "Shared workspace (inherit)";
+    case "share":
+      return "Per-worker working copy (share)";
+    case "branch":
+      return "Isolated git clone (branch)";
+    default:
+      return "Coordinator decides";
+  }
 }
