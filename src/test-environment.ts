@@ -75,8 +75,9 @@ export type AgyLoginStatus = "signed_in" | "signed_out" | "unknown";
 
 /**
  * `agy login --status` (agy 1.5.x) exits 0 when signed in and 1 otherwise.
- * Older builds reject the flag, so an "unknown flag" error, or any other
- * failure, reads as "unknown" and the caller falls back to `agy models`.
+ * Older builds reject the flag, so an "unknown flag" error, a missing command,
+ * or any other failure reads as "unknown" and the caller falls back to
+ * `agy models`.
  */
 export async function probeAgyLoginStatus(
   command: string,
@@ -90,6 +91,11 @@ export async function probeAgyLoginStatus(
     const output = `${typeof rec.stdout === "string" ? rec.stdout : ""}\n${typeof rec.stderr === "string" ? rec.stderr : ""}`;
     if (/flags? provided but not defined|unknown (?:flag|option)/i.test(output)) {
       return { status: "unknown", detail: null };
+    }
+    // A missing command run through cmd.exe also exits 1; that says nothing
+    // about sign-in, and the version check reports it separately.
+    if (/is not recognized as an internal or external command|cannot find the (?:path|file)|command not found/i.test(output)) {
+      return { status: "unknown", detail: describeError(err) };
     }
     if (rec.code === 1) {
       return { status: "signed_out", detail: output.trim().split(/\r?\n/)[0] || null };
