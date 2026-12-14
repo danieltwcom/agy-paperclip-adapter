@@ -36,4 +36,6 @@ jobs:
         run: npm test
 
       - name: Publish dry-run (verify package contents)
-        run: npm publish --dry-run
+        # An explicit tag keeps the dry run from failing when the registry's
+        # "latest" for this name is a higher version than package.json.
+        run: npm publish --dry-run --tag ci-dry-run
