@@ -43,7 +43,10 @@ const STRING_KEYS = [
  * identity `execute` compares before resuming; dropping it (as a string-only
  * allowlist did) made every remote resume compare against `{}`.
  */
-const OBJECT_KEYS = ["remoteExecution"] as const;
+// conversationUsage: agy's running usage total for the conversation after the
+// last run, used to turn the next resumed run's cumulative total into a per-run
+// figure.
+const OBJECT_KEYS = ["remoteExecution", "conversationUsage"] as const;
 
 function copyKnownKeys(from: Record<string, unknown>, to: Record<string, unknown>): void {
   for (const key of STRING_KEYS) {

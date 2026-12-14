@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Resumed conversations no longer report agy's running conversation total as one run's
+  usage (runs were logged at millions of input tokens). The per-run figure is the result
+  minus the total stored after the previous run, or the summed step usage.
+- A healthy quota reading pairs its percentage with the reset time of the same limit
+  (it used to show the weekly percentage with the five-hour reset).
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

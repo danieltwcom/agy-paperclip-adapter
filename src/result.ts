@@ -80,6 +80,78 @@ export function addUsage(
  * Copy the wake/issue identifiers from the run context into the child env so a
  * shell inside agy can call the Paperclip API for the right issue.
  */
+function readUsageTotals(raw: unknown): UsageSummary | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const rec = raw as Record<string, unknown>;
+  const num = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  const inputTokens = num(rec.inputTokens);
+  const outputTokens = num(rec.outputTokens);
+  if (inputTokens === null || outputTokens === null) return null;
+  const cached = num(rec.cachedInputTokens);
+  return { inputTokens, outputTokens, ...(cached !== null ? { cachedInputTokens: cached } : {}) };
+}
+
+export interface ResolvedRunUsage {
+  /** Usage for this invocation only. */
+  usage: UsageSummary | undefined;
+  /** agy's running total for the conversation after this run, when known. */
+  conversationUsage: UsageSummary | null;
+  basis: "result" | "result_minus_baseline" | "steps";
+}
+
+/**
+ * Work out one invocation's own usage.
+ *
+ * On a fresh conversation agy's result event totals the invocation, so it is
+ * used as is. On a resumed conversation the result event is a running total for
+ * the whole conversation (observed on agy 1.5.30: each resumed result minus the
+ * previous one equals that run's summed step usage exactly), so the per-run
+ * figure is the result minus the total stored after the previous run, or, when
+ * no usable baseline is stored, the sum of this run's steps.
+ */
+export function resolveRunUsage(input: {
+  resumed: boolean;
+  resultUsage: UsageSummary | undefined;
+  stepUsage: UsageSummary | undefined;
+  baseline: unknown;
+}): ResolvedRunUsage {
+  const { resultUsage, stepUsage } = input;
+  if (!input.resumed) {
+    return {
+      usage: resultUsage ?? stepUsage,
+      conversationUsage: resultUsage ?? stepUsage ?? null,
+      basis: resultUsage ? "result" : "steps",
+    };
+  }
+  const baseline = readUsageTotals(input.baseline);
+  if (resultUsage && baseline) {
+    const input_ = resultUsage.inputTokens - baseline.inputTokens;
+    const output = resultUsage.outputTokens - baseline.outputTokens;
+    const cachedNow = resultUsage.cachedInputTokens;
+    const cached = typeof cachedNow === "number" ? cachedNow - (baseline.cachedInputTokens ?? 0) : null;
+    if (input_ >= 0 && output >= 0 && (cached === null || cached >= 0)) {
+      return {
+        usage: {
+          inputTokens: input_,
+          outputTokens: output,
+          ...(cached !== null ? { cachedInputTokens: cached } : {}),
+        },
+        conversationUsage: resultUsage,
+        basis: "result_minus_baseline",
+      };
+    }
+  }
+  if (resultUsage) {
+    // No usable baseline. The steps are exact for this invocation; without
+    // them, nothing can be attributed to this run.
+    return { usage: stepUsage, conversationUsage: resultUsage, basis: "steps" };
+  }
+  // Truncated resumed run: keep the running total moving when a baseline exists.
+  const next = baseline && stepUsage ? addUsage(baseline, stepUsage) ?? null : null;
+  return { usage: stepUsage, conversationUsage: next, basis: "steps" };
+}
+
 export function applyWakeEnv(env: Record<string, string>, context: Record<string, unknown>): void {
   const readTrimmed = (...keys: string[]): string | null => {
     for (const key of keys) {

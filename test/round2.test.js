@@ -710,3 +710,101 @@ test("the adapter module exposes the new hooks", () => {
   assert.equal(adapter.runtimeToolDelivery, "native_mcp");
   assert.equal(typeof adapter.getQuotaWindows, "function");
 });
+
+test("a healthy bucket reports the reset of the window its percentage comes from", () => {
+  const snapshot = summarizeQuotaWindows(
+    [
+      { bucket: "gemini", label: "Weekly Limit Remaining", remainingPct: 79, disabled: false, resetAt: "2026-12-20T04:10:27Z" },
+      { bucket: "gemini", label: "Five Hour Limit Remaining", remainingPct: 100, disabled: false, resetAt: "2026-12-14T18:12:30Z" },
+    ],
+    0,
+  );
+  assert.equal(snapshot.buckets.gemini.remainingPct, 79);
+  assert.equal(snapshot.buckets.gemini.resetAt, "2026-12-20T04:10:27Z");
+});
+
+// ── Per-run usage on resumed conversations ──────────────────────────────────
+
+test("resolveRunUsage: fresh runs use the result; resumed runs subtract the stored total", async () => {
+  const { resolveRunUsage } = await import("../dist/result.js");
+  const result = { inputTokens: 9_372_526, outputTokens: 362_347, cachedInputTokens: 45_282_043 };
+  const steps = { inputTokens: 49_767, outputTokens: 4_272, cachedInputTokens: 408_206 };
+  const baseline = { inputTokens: 9_322_759, outputTokens: 358_075, cachedInputTokens: 44_873_837 };
+
+  const fresh = resolveRunUsage({ resumed: false, resultUsage: result, stepUsage: steps, baseline: null });
+  assert.deepEqual(fresh.usage, result);
+  assert.equal(fresh.basis, "result");
+
+  const resumed = resolveRunUsage({ resumed: true, resultUsage: result, stepUsage: steps, baseline });
+  assert.deepEqual(resumed.usage, steps, "real numbers from agy 1.5.30: the delta equals the step sum");
+  assert.deepEqual(resumed.conversationUsage, result);
+  assert.equal(resumed.basis, "result_minus_baseline");
+
+  const noBaseline = resolveRunUsage({ resumed: true, resultUsage: result, stepUsage: steps, baseline: undefined });
+  assert.deepEqual(noBaseline.usage, steps);
+  assert.equal(noBaseline.basis, "steps");
+
+  // A baseline larger than the result (e.g. a compacted conversation) is not trusted.
+  const shrunk = resolveRunUsage({
+    resumed: true,
+    resultUsage: result,
+    stepUsage: steps,
+    baseline: { inputTokens: 99_999_999, outputTokens: 1 },
+  });
+  assert.deepEqual(shrunk.usage, steps);
+
+  const truncated = resolveRunUsage({ resumed: true, resultUsage: undefined, stepUsage: steps, baseline });
+  assert.deepEqual(truncated.usage, steps);
+  assert.deepEqual(truncated.conversationUsage, result);
+});
+
+test("execute() bills a resumed run for its own tokens, not the conversation total", async () => {
+  await withIsolatedState(async (dir) => {
+    const fakeAgy = await createFakeAgy(
+      dir,
+      `${PROBES}
+if (isProbe) process.exit(0);
+const resumed = a.includes("--conversation");
+const step = (i, inp, out, cache) => JSON.stringify({ event: "step_update", step_update: { conversation_id: "conv-u", step_index: i, state: "DONE", step_type: "agent_response", usage: { input_tokens: inp, output_tokens: out, cache_read_tokens: cache } } });
+const lines = [JSON.stringify({ event: "init", conversation_id: "conv-u", init: { tools: [] } })];
+if (!resumed) {
+  lines.push(step(1, 1000, 100, 0), step(2, 2000, 200, 500));
+  lines.push(JSON.stringify({ event: "result", result: { conversation_id: "conv-u", status: "SUCCESS", response: "one", num_turns: 1, usage: { input_tokens: 3000, output_tokens: 300, cache_read_tokens: 500 } } }));
+} else {
+  lines.push(step(5, 400, 40, 3000));
+  lines.push(JSON.stringify({ event: "result", result: { conversation_id: "conv-u", status: "SUCCESS", response: "two", num_turns: 2, usage: { input_tokens: 3400, output_tokens: 340, cache_read_tokens: 3500 } } }));
+}
+process.stdout.write(lines.join("\\n") + "\\n");
+process.exit(0);
+`,
+    );
+    const first = await execute(baseCtx(dir, fakeAgy));
+    assert.deepEqual(first.usage, { inputTokens: 3000, outputTokens: 300, cachedInputTokens: 500 });
+    assert.deepEqual(first.sessionParams.conversationUsage, first.usage);
+
+    const receipts = [];
+    const second = await execute(
+      baseCtx(dir, fakeAgy, {
+        runtime: { sessionId: null, sessionParams: first.sessionParams },
+        onUsage: async (r) => receipts.push(r),
+      }),
+    );
+    assert.deepEqual(second.usage, { inputTokens: 400, outputTokens: 40, cachedInputTokens: 3000 });
+    assert.deepEqual(receipts.at(-1).usage, second.usage);
+    assert.deepEqual(second.sessionParams.conversationUsage, {
+      inputTokens: 3400,
+      outputTokens: 340,
+      cachedInputTokens: 3500,
+    });
+    assert.equal(second.resultJson.usage.input_tokens, 400);
+    assert.equal(second.resultJson.conversation_totals.usage.input_tokens, 3400);
+    assert.equal(second.resultJson.conversation_totals.num_turns, 2);
+
+    // A session saved by an older adapter version has no stored total: use the steps.
+    const legacy = { ...first.sessionParams };
+    delete legacy.conversationUsage;
+    const third = await execute(baseCtx(dir, fakeAgy, { runtime: { sessionId: null, sessionParams: legacy } }));
+    assert.deepEqual(third.usage, { inputTokens: 400, outputTokens: 40, cachedInputTokens: 3000 });
+    assert.equal(third.resultJson.run_usage_basis, "steps");
+  });
+});

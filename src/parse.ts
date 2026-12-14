@@ -54,6 +54,13 @@ export interface AgyParsedStream {
   /** Final assistant response text from the result event. */
   response: string | null;
   usage: UsageSummary | undefined;
+  /**
+   * Usage exactly as the result event reported it. On a resumed conversation
+   * this is agy's running total for the whole conversation, not this run.
+   */
+  resultUsage: UsageSummary | undefined;
+  /** Sum of this invocation's per-step usage (latest reading per step index). */
+  stepUsage: UsageSummary | undefined;
   /** Reasoning tokens, reported separately by agy and folded into output tokens. */
   thinkingTokens: number | null;
   numTurns: number | null;
@@ -246,6 +253,8 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
     status: null,
     response: null,
     usage: undefined,
+    resultUsage: undefined,
+    stepUsage: undefined,
     thinkingTokens: null,
     numTurns: null,
     durationSeconds: null,
@@ -384,6 +393,7 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
       const resultUsage = readUsage(result.usage);
       if (resultUsage) {
         parsed.usage = resultUsage.usage;
+        parsed.resultUsage = resultUsage.usage;
         parsed.thinkingTokens = resultUsage.thinkingTokens;
       }
       const resultError = readResultError(result);
@@ -397,10 +407,13 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
 
   // Fall back to the summed per-step usage when the run died before emitting a
   // result event, so a crashed run still bills the tokens it consumed.
-  if (!parsed.usage && usageByStep.size > 0) {
+  if (usageByStep.size > 0) {
     const summed = sumStepUsage([...usageByStep.values()]);
-    parsed.usage = summed.usage;
-    parsed.thinkingTokens = summed.thinkingTokens;
+    parsed.stepUsage = summed.usage;
+    if (!parsed.usage) {
+      parsed.usage = summed.usage;
+      parsed.thinkingTokens = summed.thinkingTokens;
+    }
   }
 
   const responseText = parsed.response ?? parsed.assistantText;

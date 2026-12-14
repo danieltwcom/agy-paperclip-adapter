@@ -140,8 +140,12 @@ at a directory that does not exist in the target.
   via `--conversation`. A conversation is only resumed when its recorded `cwd` matches
   the current one, because an agy conversation is bound to the directory it was created
   in. A conversation that no longer exists triggers exactly one retry from scratch.
-- **Usage:** agy's result event totals the whole invocation, so the adapter reports
-  `usageBasis: "per_run"`. Reporting it as cumulative would double-count.
+- **Usage:** the adapter reports `usageBasis: "per_run"`. On a fresh conversation agy's
+  result event totals the invocation and is used as is. On a resumed conversation agy's
+  result event (usage, `num_turns`, `duration_seconds`) is a running total for the whole
+  conversation, so the adapter reports the result minus the total stored after the
+  previous run, or the sum of this run's steps when no total is stored. The raw totals
+  are kept under `resultJson.conversation_totals`.
 - **Billing:** reported as a Google subscription. `provider` reflects the *upstream*
   model vendor, since Antigravity also fronts Anthropic and OpenAI models.
 - **Session rotation:** when a run starts a fresh conversation and the host offers a

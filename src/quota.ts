@@ -266,13 +266,15 @@ export function summarizeQuotaWindows(
     const exhausted = exhaustedWindows.length > 0;
     const remainingPct = Math.min(...enabled.map((w) => w.remainingPct as number));
 
+    // The reported reset must belong to the window the percentage comes from:
+    // when exhausted, the latest exhausted window's reset (all must clear);
+    // otherwise the reset of the tightest window, not merely the soonest one.
     let resetAt: string | null = null;
-    const resetCandidates = (exhausted ? exhaustedWindows : enabled)
+    const resetCandidates = (exhausted ? exhaustedWindows : enabled.filter((w) => w.remainingPct === remainingPct))
       .map((w) => w.resetAt)
       .filter((r): r is string => r !== null);
     if (resetCandidates.length > 0) {
       resetCandidates.sort((a, b) => Date.parse(a) - Date.parse(b));
-      // When exhausted, wait for the latest exhausted window's reset; otherwise report the soonest reset.
       resetAt = exhausted ? resetCandidates[resetCandidates.length - 1]! : resetCandidates[0]!;
     }
 
