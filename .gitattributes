@@ -1,0 +1,6 @@
+# Keep the repo LF on every platform so Windows checkouts do not show
+# whole-file diffs. After adding this file, run once:
+#   git add --renormalize .
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf

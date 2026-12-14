@@ -308,6 +308,20 @@ test("auth preference, GEMINI_API_KEY precedence, settings args, session authMod
   );
 });
 
+/**
+ * Script prefix for fake agy binaries: exit quietly for the adapter's own
+ * capability / catalog / quota probes (`--version`, `--help`, `models`,
+ * `usage`) so a test only observes real run invocations.
+ */
+const IGNORE_PROBES = `
+{
+  const probeArgs = process.argv.slice(2);
+  if (probeArgs.includes("--version") || probeArgs.includes("--help") || probeArgs.at(-1) === "models" || probeArgs.at(-1) === "usage") {
+    process.exit(0);
+  }
+}
+`;
+
 async function createFakeAgyCommand(tmpDir, behaviorScript) {
   const jsPath = path.join(tmpDir, "fake-agy.mjs");
   await fs.writeFile(jsPath, behaviorScript, "utf8");
@@ -418,6 +432,7 @@ test("execute() proactively falls back to Gemini API key with remapped CEO model
       tmpDir,
       `
 import fs from "node:fs";
+${IGNORE_PROBES}
 const args = process.argv.slice(2);
 fs.appendFileSync(
   ${JSON.stringify(logFile)},
@@ -460,7 +475,9 @@ process.exit(0);
 
     assert.equal(result.exitCode, 0);
     assert.equal(result.billingType, "api");
-    assert.equal(result.pricingContext?.serviceTier, "flex");
+    // The proxy was started (see baseUrl below) but this fake agy never sent a
+    // model call through it, so nothing was actually served at the Flex rate.
+    assert.equal(result.pricingContext?.serviceTier, "standard");
     assert.equal(result.model, "gemini-4-neon-xhigh");
     assert.equal(result.sessionParams?.authMode, "gemini");
     assert.equal(result.sessionId, "conv-api-1");
@@ -520,15 +537,17 @@ test("execute() reactively falls back to Gemini API key when per-agent fallback 
     );
     await fs.writeFile(statePath, JSON.stringify(healthySnapshot, null, 2), "utf8");
 
+    const nearReset = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().replace(/\.\d+Z$/, "Z");
     const fakeAgy = await createFakeAgyCommand(
       tmpDir,
       `
+${IGNORE_PROBES}
 const args = process.argv.slice(2);
 const settingsIdx = args.indexOf("--settings");
 const settingsVal = settingsIdx >= 0 ? args[settingsIdx + 1] : "";
 // Match regardless of Windows .cmd quote stripping
 if (!/gemini/i.test(settingsVal)) {
-  process.stderr.write("Error: RESOURCE_EXHAUSTED 429 quota will reset at 2099-12-08T13:03:06Z\\n");
+  process.stderr.write("Error: RESOURCE_EXHAUSTED 429 quota will reset at ${nearReset}\\n");
   process.exit(1);
 }
 process.stdout.write(
@@ -577,7 +596,10 @@ process.exit(0);
     // Cooldown persisted on disk for subsequent agents
     const savedState = JSON.parse(await fs.readFile(statePath, "utf8"));
     assert.equal(savedState.buckets.gemini.exhausted, true);
-    assert.equal(savedState.buckets.gemini.resetAt, "2099-12-08T13:03:06Z");
+    assert.equal(savedState.buckets.gemini.resetAt, nearReset);
+    // The account attempt is kept for the record but not billed as API usage.
+    assert.equal(result.resultJson.previous_attempts?.[0]?.authMode, "account");
+    assert.equal(result.resultJson.previous_attempts?.[0]?.reason, "account_quota_exhausted");
   } finally {
     if (prevStateEnv === undefined) delete process.env.AGY_QUOTA_STATE_PATH;
     else process.env.AGY_QUOTA_STATE_PATH = prevStateEnv;
@@ -620,6 +642,7 @@ test("execute() strips GEMINI_API_KEY during account runs but keeps it for react
       tmpDir,
       `
 import fs from "node:fs";
+${IGNORE_PROBES}
 const args = process.argv.slice(2);
 const settingsIdx = args.indexOf("--settings");
 const settingsVal = settingsIdx >= 0 ? args[settingsIdx + 1] : "";

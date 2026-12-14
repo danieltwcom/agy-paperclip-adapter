@@ -60,12 +60,12 @@ and authenticated.
 
 | Field | Default | Notes |
 |---|---|---|
-| `command` | `agy` | Executable name or absolute path |
+| `command` | `agy` | Executable name or absolute path (`AGY_COMMAND` on the host sets the default) |
 | `model` | `auto` | `auto` lets agy choose; otherwise any id from `agy models` |
 | `effort` | *(unset)* | `low` \| `medium` \| `high` → `agy --effort`. Dropped automatically when `model` already encodes an effort tier (e.g. `gemini-3.8-flash-high`) — agy rejects `--model` + `--effort` together. Only `auto`, `claude-sonnet-4-6` and `claude-opus-4-6-thinking` take an explicit value today |
 | `agyAgent` | *(unset)* | Named agy agent → `agy --agent` |
 | `cwd` | *(unset)* | Fallback working directory when no workspace is attached |
-| `instructionsFilePath` | *(unset)* | Markdown instructions prepended to every prompt |
+| `instructionsFilePath` | *(unset)* | Markdown instructions prepended to the prompt. On a resumed conversation they are only re-sent when the file changed |
 | `promptTemplate` | Paperclip default | Overrides the heartbeat prompt |
 | `bootstrapPromptTemplate` | *(unset)* | Injected only on the first run of a conversation |
 | `skillsScope` | `agent` | `agent` = per-agent skill root delivered with an extra `--add-dir`; `global` = agy's shared `~/.gemini/config/skills` |
@@ -147,8 +147,58 @@ at a directory that does not exist in the target.
 - **Failure classification:** auth, quota and transient-network failures get distinct
   error codes (`agy_auth_required`, `agy_quota_exhausted`, `agy_network_unavailable`) so
   Paperclip can retry or escalate appropriately instead of treating every failure alike.
-- **Truncated streams:** a run that never emits a result event is reported as failed,
-  not as a silent success, and still bills the tokens the last step reported.
+  Only agy's *own* diagnostics are inspected (stderr, non-JSON stdout lines, `error`
+  events and the result event's error). Tool output and assistant text are ignored, so
+  an agent that reads code mentioning "429" or "unauthorized" is not misclassified.
+- **Truncated streams:** a run that never emits a result event is reported as failed
+  with an explanatory message, not as a silent success, and still bills the summed
+  per-step usage it reported.
+- **Retries:** a retry on the same backend (fresh conversation) adds its usage to the
+  run. A retry on another backend (account quota -> API key) is recorded under
+  `resultJson.previous_attempts` instead, so plan tokens are not billed as API tokens.
+
+## Cost safety and state files
+
+Paid usage only happens on the Gemini API key backend. The adapter uses it when an
+agent's auth method is `gemini`, or when **Fallback to Gemini API key** is enabled
+(off by default) and the Google account quota is exhausted.
+
+- **When fallback triggers:** proactively, when the shared quota cache says the
+  account bucket for the model is at 0%; or reactively, when an account run fails and
+  agy's own diagnostics report quota exhaustion. The run is then retried once on the key.
+- **Which model it uses:** `fallbackModel` if set (per agent, or `AGY_FALLBACK_MODEL`).
+  Otherwise Gemini models that exist on the API are used as-is, and account-only models
+  (orchestrators, Claude, GPT) map to the newest matching Gemini API family, **at the
+  effort tier you asked for** (the `effort` setting or the model's own suffix) when that
+  tier is live, else the highest tier.
+- **Low-cost mode** (`flex` / `batch` / `auto`) routes key-billed calls through a local
+  loopback proxy that never escalates to Standard pricing. Batch submits every model
+  turn as its own Batch API job, and jobs can take minutes or longer, so prefer Flex for
+  interactive agents. The reported `pricingContext.serviceTier` reflects what the proxy
+  actually served (`standard` when it served nothing).
+
+State files, all safe to delete while Paperclip is stopped:
+
+| File | Purpose | Override |
+|---|---|---|
+| `~/.agy-paperclip/quota-state.json` | Shared Google-account quota snapshot and cooldowns. Delete it to clear a cooldown immediately | `AGY_QUOTA_STATE_PATH` |
+| `~/.agy-paperclip/batch-jobs.json` | Ledger of in-flight Batch API jobs (name, pid, key *hash*). Jobs whose process died are cancelled the next time a batch is sent with the same key | `AGY_BATCH_JOBS_PATH` |
+| `~/.agy-paperclip/config.json` | Global defaults (hot-reloaded). Invalid JSON is reported by **Test environment** | `AGY_GLOBAL_CONFIG_PATH` |
+
+A reactive cooldown uses the reset time from `agy usage` when available. A reset time
+scraped from error output is only trusted when it is in the future and within a week;
+otherwise a 15-minute cooldown is used.
+
+## Windows
+
+- Probes (`agy --version`, `--help`, `models`, `usage`) run `agy` directly and, if it is
+  a `.cmd`/`.bat` shim or cannot be started directly, retry through `cmd.exe` with
+  proper escaping. A failed probe now shows up as a warning in **Test environment**
+  instead of silently falling back to built-in defaults.
+- On a local Windows host the prompt's Paperclip API recipe uses PowerShell
+  (`Invoke-RestMethod`) instead of bash/curl.
+- The repo is normalized to LF via `.gitattributes`. After pulling this change once, run
+  `git add --renormalize .` so existing CRLF working copies stop showing as modified.
 
 ## Development
 

@@ -14,17 +14,16 @@
  * or repeatedly firing doomed Google-account runs while a weekly/5h limit is at 0%.
  */
 
-import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 
 import type { ProviderQuotaResult, QuotaWindow } from "@paperclipai/adapter-utils";
 
 import { AGY_ACCOUNT_SETTINGS_JSON } from "./config-env.js";
+import { execAgyFile } from "./exec.js";
+import { extractAgyDiagnosticText } from "./parse.js";
 
-const execFileAsync = promisify(execFile);
 
 export type AgyQuotaBucket = "gemini" | "claude_gpt";
 
@@ -54,6 +53,14 @@ export const HEALTHY_QUOTA_CACHE_TTL_MS = 2 * 60 * 1000;
 
 /** Fallback cooldown duration when a runtime quota error provides no reset timestamp. */
 export const DEFAULT_REACTIVE_COOLDOWN_MS = 15 * 60 * 1000;
+
+/**
+ * Upper bound for a reset timestamp scraped from run output. The longest agy
+ * account window is weekly, so anything further out is not a quota reset (it is
+ * some other date that happened to be printed) and must not park every agent
+ * on the paid API key.
+ */
+export const MAX_SCRAPED_RESET_MS = 7 * 24 * 60 * 60 * 1000 + 60 * 60 * 1000;
 
 const USAGE_PROBE_TIMEOUT_MS = 15_000;
 const ISO_TIMESTAMP_RE = /\b20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/;
@@ -247,6 +254,14 @@ async function writeSnapshotToDisk(stateFilePath: string, snapshot: AgyQuotaSnap
   }
 }
 
+/** Account-plan probes never need the API key; keep it out of their env. */
+function withoutGeminiApiKey(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (env.GEMINI_API_KEY === undefined) return env;
+  const copy = { ...env };
+  delete copy.GEMINI_API_KEY;
+  return copy;
+}
+
 function mergeSnapshots(
   base: AgyQuotaSnapshot | null,
   incoming: AgyQuotaSnapshot,
@@ -280,15 +295,11 @@ export async function probeAccountUsage(opts: {
 }): Promise<AgyQuotaSnapshot | null> {
   const command = opts.command?.trim() || "agy";
   try {
-    const { stdout } = await execFileAsync(
-      command,
-      ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"],
-      {
-        env: opts.env ?? process.env,
-        timeout: opts.timeoutMs ?? USAGE_PROBE_TIMEOUT_MS,
-        maxBuffer: 1024 * 1024,
-      },
-    );
+    const { stdout } = await execAgyFile(command, ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"], {
+      env: withoutGeminiApiKey(opts.env ?? process.env),
+      timeout: opts.timeoutMs ?? USAGE_PROBE_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+    });
     const windows = parseAgyUsageOutput(stdout);
     if (windows.length === 0) return null;
     return summarizeQuotaWindows(windows, Date.now());
@@ -389,9 +400,12 @@ export async function recordRuntimeQuotaExhaustion(opts: {
   if (probedBucket?.exhausted && probedBucket.resetAt) {
     resetAt = probedBucket.resetAt;
   } else {
+    const scraped = extractResetTimestampFromText(opts.stderr, extractAgyDiagnosticText(opts.stdout));
+    const scrapedMs = scraped ? Date.parse(scraped) : Number.NaN;
     resetAt =
-      extractResetTimestampFromText(opts.stderr, opts.stdout) ??
-      new Date(now + DEFAULT_REACTIVE_COOLDOWN_MS).toISOString();
+      scraped && Number.isFinite(scrapedMs) && scrapedMs > now && scrapedMs - now <= MAX_SCRAPED_RESET_MS
+        ? scraped
+        : new Date(now + DEFAULT_REACTIVE_COOLDOWN_MS).toISOString();
   }
 
   const state: AgyBucketQuotaState = {
@@ -437,17 +451,13 @@ export async function getAgyQuotaWindows(opts?: {
   command?: string;
   env?: NodeJS.ProcessEnv;
 }): Promise<ProviderQuotaResult> {
-  const command = opts?.command?.trim() || "agy";
+  const command = opts?.command?.trim() || process.env.AGY_COMMAND?.trim() || "agy";
   try {
-    const { stdout } = await execFileAsync(
-      command,
-      ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"],
-      {
-        env: opts?.env ?? process.env,
-        timeout: USAGE_PROBE_TIMEOUT_MS,
-        maxBuffer: 1024 * 1024,
-      },
-    );
+    const { stdout } = await execAgyFile(command, ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"], {
+      env: withoutGeminiApiKey(opts?.env ?? process.env),
+      timeout: USAGE_PROBE_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+    });
     const parsed = parseAgyUsageOutput(stdout);
     const windows: QuotaWindow[] = parsed
       .filter((w) => !w.disabled && w.remainingPct !== null)

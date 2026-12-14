@@ -220,6 +220,26 @@ function summarizeSwarmTools(tools: AgyToolInvocation[]): AgySwarmSummary | null
   };
 }
 
+function sumStepUsage(
+  entries: Array<{ usage: UsageSummary; thinkingTokens: number | null }>,
+): { usage: UsageSummary; thinkingTokens: number | null } {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cached: number | null = null;
+  let thinking: number | null = null;
+  for (const entry of entries) {
+    inputTokens += entry.usage.inputTokens;
+    outputTokens += entry.usage.outputTokens;
+    if (typeof entry.usage.cachedInputTokens === "number") {
+      cached = (cached ?? 0) + entry.usage.cachedInputTokens;
+    }
+    if (entry.thinkingTokens !== null) thinking = (thinking ?? 0) + entry.thinkingTokens;
+  }
+  const usage: UsageSummary = { inputTokens, outputTokens };
+  if (cached !== null) usage.cachedInputTokens = cached;
+  return { usage, thinkingTokens: thinking };
+}
+
 export function parseAgyJsonl(stdout: string): AgyParsedStream {
   const parsed: AgyParsedStream = {
     conversationId: null,
@@ -243,7 +263,11 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
   // Tools are reported twice (ACTIVE then DONE) keyed by step_index, so
   // in-progress calls can be upgraded in place instead of duplicated.
   const toolsByStep = new Map<number, AgyToolInvocation>();
-  let lastStepUsage: { usage: UsageSummary; thinkingTokens: number | null } | null = null;
+  // Step usage is per step (not cumulative), and a step can report usage more
+  // than once (ACTIVE then DONE), so keep the latest reading per step index and
+  // sum across steps when the run dies before its result event.
+  const usageByStep = new Map<number | string, { usage: UsageSummary; thinkingTokens: number | null }>();
+  let anonymousUsageSeq = 0;
   let lastResponseStepIndex: number | null = null;
 
   for (const rawLine of stdout.split(/\r?\n/)) {
@@ -285,7 +309,10 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
       parsed.conversationId = asTrimmedString(step.conversation_id) ?? parsed.conversationId;
 
       const stepUsage = readUsage(step.usage);
-      if (stepUsage) lastStepUsage = stepUsage;
+      if (stepUsage) {
+        const usageKey = asFiniteNumber(step.step_index) ?? `anon-${anonymousUsageSeq++}`;
+        usageByStep.set(usageKey, stepUsage);
+      }
 
       const stepType = asTrimmedString(step.step_type);
       const state = asTrimmedString(step.state);
@@ -368,11 +395,12 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
   parsed.tools = [...toolsByStep.values()].sort((a, b) => a.stepIndex - b.stepIndex);
   parsed.swarm = summarizeSwarmTools(parsed.tools);
 
-  // Fall back to the last step's usage when the run died before emitting a
+  // Fall back to the summed per-step usage when the run died before emitting a
   // result event, so a crashed run still bills the tokens it consumed.
-  if (!parsed.usage && lastStepUsage) {
-    parsed.usage = lastStepUsage.usage;
-    parsed.thinkingTokens = lastStepUsage.thinkingTokens;
+  if (!parsed.usage && usageByStep.size > 0) {
+    const summed = sumStepUsage([...usageByStep.values()]);
+    parsed.usage = summed.usage;
+    parsed.thinkingTokens = summed.thinkingTokens;
   }
 
   const responseText = parsed.response ?? parsed.assistantText;
@@ -435,6 +463,61 @@ const SESSION_UNRECOVERABLE_PATTERNS: RegExp[] = [
   /failed\s+to\s+(?:load|resume|open)\s+conversation/i,
 ];
 
+/**
+ * Reduce agy's stdout to the parts that can describe agy's *own* failure.
+ *
+ * stdout is mostly the NDJSON transcript: assistant text and every tool
+ * output the agent saw. Matching error patterns against that misfires on
+ * ordinary work (an agent reading HTTP client code that mentions "429" is not a
+ * quota error), and a misfire here can route runs onto a paid API key. So only
+ * these count:
+ *   - lines that are not JSON objects (agy's own plain-text diagnostics),
+ *   - `error` events and any error-looking fields on them,
+ *   - the error fields of the `result` event.
+ * Tool outputs and assistant text deltas are deliberately excluded.
+ */
+export function extractAgyDiagnosticText(stdout: string | null | undefined): string {
+  if (!stdout) return "";
+  const out: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    if (!line.startsWith("{")) {
+      out.push(line);
+      continue;
+    }
+    let event: Record<string, unknown> | null = null;
+    try {
+      event = asRecord(JSON.parse(line));
+    } catch {
+      // A line that looks like JSON but is not is plain diagnostic output.
+      out.push(line);
+      continue;
+    }
+    if (!event) continue;
+    const kind = asTrimmedString(event.event);
+    if (kind === "error") {
+      const payload = asRecord(event.error);
+      const message =
+        asTrimmedString(event.error) ??
+        asTrimmedString(event.message) ??
+        (payload ? readResultError({ error: payload }) ?? asTrimmedString(payload.status) : null);
+      if (message) out.push(message);
+      if (payload && typeof payload.code === "number") out.push(String(payload.code));
+      continue;
+    }
+    if (kind === "result") {
+      const result = asRecord(event.result);
+      if (!result) continue;
+      const message = readResultError(result);
+      if (message) out.push(message);
+      const status = asTrimmedString(result.status);
+      if (status && status !== AGY_SUCCESS_STATUS) out.push(status);
+    }
+  }
+  return out.join("\n");
+}
+
 function matchesAny(patterns: RegExp[], ...texts: Array<string | null | undefined>): boolean {
   for (const text of texts) {
     if (!text) continue;
@@ -448,6 +531,8 @@ function matchesAny(patterns: RegExp[], ...texts: Array<string | null | undefine
 /**
  * Detect that agy needs an interactive login. Paperclip surfaces this as a
  * distinct error code so the operator sees "authenticate", not "unknown crash".
+ * Only stderr, agy's own diagnostics and the result error are inspected (see
+ * extractAgyDiagnosticText).
  */
 export function detectAgyAuthRequired(input: {
   stdout?: string | null;
@@ -456,7 +541,12 @@ export function detectAgyAuthRequired(input: {
 }): { requiresAuth: boolean } {
   const resultError = input.parsed?.errorMessage ?? null;
   return {
-    requiresAuth: matchesAny(AUTH_PATTERNS, input.stdout, input.stderr, resultError),
+    requiresAuth: matchesAny(
+      AUTH_PATTERNS,
+      extractAgyDiagnosticText(input.stdout),
+      input.stderr,
+      resultError,
+    ),
   };
 }
 
@@ -466,14 +556,14 @@ export function detectAgyQuotaExhausted(input: {
   parsed?: AgyParsedStream | null;
 }): boolean {
   const resultError = input.parsed?.errorMessage ?? null;
-  return matchesAny(QUOTA_PATTERNS, input.stdout, input.stderr, resultError);
+  return matchesAny(QUOTA_PATTERNS, extractAgyDiagnosticText(input.stdout), input.stderr, resultError);
 }
 
 export function isAgyTransientNetworkError(
   stdout?: string | null,
   stderr?: string | null,
 ): boolean {
-  return matchesAny(TRANSIENT_PATTERNS, stdout, stderr);
+  return matchesAny(TRANSIENT_PATTERNS, extractAgyDiagnosticText(stdout), stderr);
 }
 
 /**
@@ -484,7 +574,7 @@ export function isAgySessionUnrecoverableError(
   stdout?: string | null,
   stderr?: string | null,
 ): boolean {
-  return matchesAny(SESSION_UNRECOVERABLE_PATTERNS, stdout, stderr);
+  return matchesAny(SESSION_UNRECOVERABLE_PATTERNS, extractAgyDiagnosticText(stdout), stderr);
 }
 
 /** Human-readable failure line for a non-success result event. */

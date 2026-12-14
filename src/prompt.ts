@@ -8,6 +8,7 @@
  *   session handoff → runtime env note → API access note → heartbeat prompt
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -43,6 +44,18 @@ export interface BuildPromptInput {
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   /** Optional Swarm orchestration configuration. */
   swarm?: AgySwarmPromptConfig;
+  /**
+   * Hash of the instructions already sent in the conversation being resumed
+   * (from session params). When it matches the current file, the instructions
+   * are not re-sent: they are already in agy's transcript, and repeating them
+   * on every heartbeat only grows the conversation.
+   */
+  previousInstructionsHash?: string | null;
+  /**
+   * Shell flavour for the API access recipe. "powershell" on a local Windows
+   * host, where agy runs commands in PowerShell and the bash recipe fails.
+   */
+  shell?: "posix" | "powershell";
 }
 
 export interface BuiltPrompt {
@@ -54,6 +67,12 @@ export interface BuiltPrompt {
   swarmActivated: boolean;
   /** Reason Swarm mode was activated (or "none"). */
   swarmTriggerReason: AgySwarmTriggerReason;
+  /** sha256 (truncated) of the instructions file content, or null when none was loaded. */
+  instructionsHash: string | null;
+}
+
+export function hashInstructions(contents: string): string {
+  return crypto.createHash("sha256").update(contents).digest("hex").slice(0, 16);
 }
 
 const SWARM_LINE_RE = /^\s*\/swarm(?:\s|$)/im;
@@ -136,8 +155,26 @@ function renderPaperclipEnvNote(env: Record<string, string>): string {
 }
 
 /** Spell out the curl recipe for the control plane, including base-URL normalization. */
-function renderApiAccessNote(env: Record<string, string>): string {
+export function renderApiAccessNote(
+  env: Record<string, string>,
+  shell: "posix" | "powershell" = "posix",
+): string {
   if (!env.PAPERCLIP_API_URL || !env.PAPERCLIP_API_KEY) return "";
+  if (shell === "powershell") {
+    return [
+      "Paperclip API access note:",
+      "Commands run in PowerShell on this host. Use Invoke-RestMethod (in Windows PowerShell 5.1 `curl` is an alias for Invoke-WebRequest, not real curl).",
+      "Normalize the base URL before adding API paths:",
+      "  $PaperclipApiBase = $env:PAPERCLIP_API_URL.TrimEnd('/') -replace '/api$', ''",
+      "  $PaperclipHeaders = @{ Authorization = \"Bearer $env:PAPERCLIP_API_KEY\"; 'X-Paperclip-Run-Id' = $env:PAPERCLIP_RUN_ID }",
+      "GET example:",
+      '  Invoke-RestMethod -Headers $PaperclipHeaders -Uri "$PaperclipApiBase/api/agents/me"',
+      "Scoped issue comment example:",
+      "  Invoke-RestMethod -Method Post -Headers $PaperclipHeaders -ContentType 'application/json'" +
+        " -Body (@{ body = 'Status update from agent.' } | ConvertTo-Json)" +
+        ' -Uri "$PaperclipApiBase/api/issues/$env:PAPERCLIP_TASK_ID/comments"',
+    ].join("\n");
+  }
   return [
     "Paperclip API access note:",
     "Use terminal commands with curl to make Paperclip API requests.",
@@ -158,18 +195,30 @@ export async function buildAgyPrompt(input: BuildPromptInput): Promise<BuiltProm
 
   const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
   let instructionsPrefix = "";
+  let instructionsHash: string | null = null;
   if (instructionsFilePath) {
     const instructionsDir = `${path.dirname(instructionsFilePath)}/`;
     try {
       const contents = await fs.readFile(instructionsFilePath, "utf8");
-      instructionsPrefix =
-        `${contents}\n\n` +
-        `The above agent instructions were loaded from ${instructionsFilePath}. ` +
-        `Resolve any relative file references from ${instructionsDir}.\n\n`;
-      notes.push(
-        `Loaded agent instructions from ${instructionsFilePath}`,
-        `Prepended instructions + path directive to prompt (relative references from ${instructionsDir}).`,
-      );
+      instructionsHash = hashInstructions(contents);
+      const alreadyInConversation =
+        Boolean(conversationId) &&
+        Boolean(input.previousInstructionsHash) &&
+        input.previousInstructionsHash === instructionsHash;
+      if (alreadyInConversation) {
+        notes.push(
+          `Agent instructions from ${instructionsFilePath} are unchanged since they were sent in this conversation; not re-sending them.`,
+        );
+      } else {
+        instructionsPrefix =
+          `${contents}\n\n` +
+          `The above agent instructions were loaded from ${instructionsFilePath}. ` +
+          `Resolve any relative file references from ${instructionsDir}.\n\n`;
+        notes.push(
+          `Loaded agent instructions from ${instructionsFilePath}`,
+          `Prepended instructions + path directive to prompt (relative references from ${instructionsDir}).`,
+        );
+      }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       await onLog(
@@ -215,7 +264,7 @@ export async function buildAgyPrompt(input: BuildPromptInput): Promise<BuiltProm
 
   const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
   const paperclipEnvNote = renderPaperclipEnvNote(env);
-  const apiAccessNote = renderApiAccessNote(env);
+  const apiAccessNote = renderApiAccessNote(env, input.shell ?? "posix");
 
   let swarmActivated = false;
   let swarmTriggerReason: AgySwarmTriggerReason = "none";
@@ -292,5 +341,6 @@ export async function buildAgyPrompt(input: BuildPromptInput): Promise<BuiltProm
     notes,
     swarmActivated,
     swarmTriggerReason,
+    instructionsHash,
   };
 }

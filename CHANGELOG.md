@@ -5,6 +5,53 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Quota, auth, network and lost-conversation detection no longer scans tool output or
+  assistant text. Previously an agent that read code mentioning "429" and then failed
+  was retried on the paid Gemini API key, and a date found in that code could set a
+  multi-year quota cooldown for every agent.
+- Scraped quota reset times are only trusted from agy's own diagnostics, in the future
+  and within a week.
+- Failed runs always carry an error message (an empty stderr used to yield `null`).
+- The session codec keeps `remoteExecution`, so remote targets resume correctly.
+- Two `execute()` tests that broke when live CLI probing was added.
+- Batch API: polling errors are retried instead of abandoning a still-billing job,
+  unexpected failures cancel the job, and jobs orphaned by a crashed process are
+  cancelled on the next submission with the same key. Non-SSE `streamGenerateContent`
+  answers with a JSON array, as the real API does.
+- Flex: connection errors are retried like shed requests; mid-stream failures no longer
+  try to write a second status line.
+- `pricingContext.serviceTier` reports only what the proxy actually served.
+- Truncated runs sum per-step usage instead of keeping the last step only; same-backend
+  retries add their usage; cross-backend attempts are listed in `previous_attempts`.
+- Per-agent skill sync prunes links to skills removed from the company, re-points links
+  to an older skill version, and compares Windows junction targets correctly.
+- Account-plan probes (`--version`, `--help`, account `models`, `usage`) no longer
+  receive `GEMINI_API_KEY`.
+
+### Added
+
+- Windows-safe probe runner (`execAgyFile`) with `.cmd` shim support and recorded
+  probe failures surfaced by `testEnvironment`.
+- PowerShell variant of the Paperclip API recipe on local Windows hosts.
+- Instructions are only re-sent on a resumed conversation when the file changed.
+- Per-agent `batchCoalesceMs` and `flexMaxRetries`; number fields accept strings.
+- `AGY_COMMAND` for entry points called without an agent config.
+- Paid fallback keeps the requested effort tier when it is live.
+- Warnings for invalid `~/.agy-paperclip/config.json` and unterminated quotes in
+  `extraArgs`.
+- `.gitattributes` (LF), Windows in the CI matrix, README sections on cost safety,
+  state files and Windows.
+
+### Changed
+
+- The Batch per-turn timeout field no longer has a form default, so the global
+  `AGY_BATCH_TURN_TIMEOUT_SEC` applies unless an agent overrides it.
+- Pure result helpers moved from `execute.ts` to `result.ts`.
+
 ## [0.2.1] - 2026-09-10
 
 ### Added

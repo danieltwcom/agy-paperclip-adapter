@@ -6,9 +6,6 @@
  * independent Low-Cost Mode settings, and live model/Batch API compatibility.
  */
 
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
 import type {
   AdapterEnvironmentCheck,
   AdapterEnvironmentTestContext,
@@ -22,18 +19,22 @@ import {
   AGY_ACCOUNT_SETTINGS_JSON,
   AGY_GEMINI_SETTINGS_JSON,
   applyConfiguredEnv,
-  parseExtraArgs,
+  parseExtraArgsWithWarnings,
   resolveApiFallbackModel,
   resolveEffectiveAgentPreferences,
   resolveGeminiApiKey,
 } from "./config-env.js";
 import { ADAPTER_TYPE, AGY_INSTALL_HINT } from "./constants.js";
+import { execAgyFile } from "./exec.js";
 import {
+  defaultGlobalConfigPath,
   formatAuthModeLabel,
   formatLowCostModeLabel,
   formatSwarmModeLabel,
+  readGlobalConfigFileDiagnostics,
 } from "./global-config.js";
 import {
+  defaultAgyCommand,
   discoverAgyModelCatalog,
   parseAgyModelsOutput,
   pickLiveGeminiApiEquivalent,
@@ -44,7 +45,6 @@ import {
   probeAccountUsage,
 } from "./quota.js";
 
-const execFileAsync = promisify(execFile);
 
 function extractSettingsArgs(extraArgs: string[]): string[] {
   for (let i = 0; i < extraArgs.length; i += 1) {
@@ -74,11 +74,12 @@ export async function testEnvironment(
   ctx: AdapterEnvironmentTestContext,
 ): Promise<AdapterEnvironmentTestResult> {
   const checks: AdapterEnvironmentCheck[] = [];
-  const command = asString(ctx.config.command, "agy");
+  const command = asString(ctx.config.command, "").trim() || defaultAgyCommand();
   const configuredModel = asString(ctx.config.model, "").trim();
   const configuredFallbackModel = asString(ctx.config.fallbackModel, "").trim();
   const timeoutSec = asNumber(ctx.config.timeoutSec, 3600);
-  const extraArgs = parseExtraArgs(ctx.config.extraArgs);
+  const extraArgsParse = parseExtraArgsWithWarnings(ctx.config.extraArgs);
+  const extraArgs = extraArgsParse.args;
   const configuredEnv: Record<string, string> = {};
   applyConfiguredEnv(configuredEnv, ctx.config);
   const probeEnv: NodeJS.ProcessEnv = { ...process.env, ...configuredEnv };
@@ -100,18 +101,46 @@ export async function testEnvironment(
     });
   }
 
+  const globalConfigPath = defaultGlobalConfigPath();
+  const globalConfigError = readGlobalConfigFileDiagnostics(globalConfigPath).error;
+  if (globalConfigError) {
+    checks.push({
+      code: "agy_global_config_invalid",
+      level: "warn",
+      message: `Ignoring ${globalConfigPath}: ${globalConfigError}`,
+      hint: "Fix the JSON so global defaults (auth method, fallback, low-cost mode, swarm) apply.",
+    });
+  }
+
+  for (const warning of extraArgsParse.warnings) {
+    checks.push({
+      code: "agy_extra_args_suspicious",
+      level: "warn",
+      message: warning,
+      hint: "Check quoting in Extra arguments.",
+    });
+  }
+
   let versionOk = false;
   try {
-    const { stdout } = await execFileAsync(command, ["--version"], { timeout: 20_000 });
+    const { stdout } = await execAgyFile(command, ["--version"], { timeout: 20_000 });
     const version = stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
     versionOk = version.length > 0;
-    const caps = await getAgyCliCapabilities(command, { env: probeEnv });
+    const caps = await getAgyCliCapabilities(command, { env: probeEnv, forceRefresh: true });
     checks.push({
       code: "agy_command_found",
       level: "info",
       message: `Found ${command}${version ? ` (version ${version})` : ""}.`,
       detail: `Synced CLI options — effort: ${caps.effortLevels.join("|")}; mode: ${caps.modes.join(", ")}`,
     });
+    if (caps.probeError) {
+      checks.push({
+        code: "agy_cli_probe_failed",
+        level: "warn",
+        message: "Could not read `agy --help`; effort levels and modes fall back to built-in defaults.",
+        detail: caps.probeError,
+      });
+    }
   } catch (err) {
     checks.push({
       code: "agy_command_missing",
@@ -177,7 +206,7 @@ export async function testEnvironment(
       const settingsArgs =
         explicitSettings.length > 0 ? explicitSettings : ["--settings", AGY_GEMINI_SETTINGS_JSON];
       try {
-        const { stdout } = await execFileAsync(command, [...settingsArgs, "models"], {
+        const { stdout } = await execAgyFile(command, [...settingsArgs, "models"], {
           env: probeEnv,
           timeout: 30_000,
           maxBuffer: 4 * 1024 * 1024,
@@ -216,7 +245,7 @@ export async function testEnvironment(
         explicitSettings.length > 0 ? explicitSettings : ["--settings", AGY_ACCOUNT_SETTINGS_JSON];
       let accountAuthOk = false;
       try {
-        const { stdout } = await execFileAsync(command, [...accountSettingsArgs, "models"], {
+        const { stdout } = await execAgyFile(command, [...accountSettingsArgs, "models"], {
           env: probeEnv,
           timeout: 30_000,
           maxBuffer: 4 * 1024 * 1024,
@@ -297,7 +326,7 @@ export async function testEnvironment(
           });
         } else {
           try {
-            const { stdout } = await execFileAsync(
+            const { stdout } = await execAgyFile(
               command,
               ["--settings", AGY_GEMINI_SETTINGS_JSON, "models"],
               {
@@ -337,7 +366,12 @@ export async function testEnvironment(
             liveGeminiApiModelIds: catalog?.geminiApiModelIds,
             pickLiveEquivalent: catalog
               ? (req) =>
-                  pickLiveGeminiApiEquivalent(req, catalog.geminiApiModelIds, catalog.effortLevels)
+                  pickLiveGeminiApiEquivalent(
+                    req,
+                    catalog.geminiApiModelIds,
+                    catalog.effortLevels,
+                    asString(ctx.config.effort, ""),
+                  )
               : undefined,
           })
         : null;

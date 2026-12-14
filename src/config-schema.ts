@@ -13,19 +13,18 @@ import {
   getAgyCliCapabilities,
 } from "./cli-capabilities.js";
 import {
-  DEFAULT_BATCH_TURN_TIMEOUT_SEC,
   formatAuthModeLabel,
   formatLowCostModeLabel,
   formatSwarmModeLabel,
   formatSwarmWorkspaceLabel,
   resolveEffectiveGlobalSettings,
 } from "./global-config.js";
-import { DEFAULT_AGY_MODEL, discoverAgyModelCatalog } from "./models.js";
+import { DEFAULT_AGY_MODEL, defaultAgyCommand, discoverAgyModelCatalog } from "./models.js";
 
 export async function getConfigSchema(): Promise<AdapterConfigSchema> {
   const [catalog, caps] = await Promise.all([
-    discoverAgyModelCatalog(),
-    getAgyCliCapabilities(),
+    discoverAgyModelCatalog({ command: defaultAgyCommand() }),
+    getAgyCliCapabilities(defaultAgyCommand()),
   ]);
   const globalDefaults = resolveEffectiveGlobalSettings();
 
@@ -117,6 +116,8 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         hint:
           "Independent of auth method: strictly stays at 50% off whenever executing via Gemini API key " +
           "(never escalates to full-price Standard), and is preserved as a no-op on Google account subscription. " +
+          "Batch (and Auto once Flex is shed) submits every model turn of a run as its own Batch API job; " +
+          "each job can take minutes or longer, so a multi-turn run can take hours. Prefer Flex for interactive work. " +
           "Enable globally via AGY_LOW_COST_MODE=auto|flex|batch in ~/.paperclip/instances/default/.env or ~/.agy-paperclip/config.json.",
         group: "Runtime",
       },
@@ -136,8 +137,9 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         label: "API fallback model (optional)",
         type: "text",
         hint:
-          "Optional model id used when executing on Gemini API key. Leave blank to keep supported Gemini models as-is " +
-          "and auto-resolve account-only models against the live Gemini API model catalog.",
+          "Optional model id used when executing on Gemini API key (this is billed to the key). Leave blank to keep " +
+          "supported Gemini models as-is and auto-resolve account-only models against the live Gemini API catalog: " +
+          "the newest matching family, at the effort tier you set (or the model's own tier), else the highest tier.",
         group: "Runtime",
       },
       {
@@ -311,10 +313,28 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         key: "batchTurnTimeoutSec",
         label: "Batch API per-turn wait cap (seconds)",
         type: "number",
-        default: DEFAULT_BATCH_TURN_TIMEOUT_SEC,
         hint:
-          "Maximum seconds the local Batch proxy waits for a single Batch API job before cancelling it " +
-          "(never escalates to Standard pricing). Global override: AGY_BATCH_TURN_TIMEOUT_SEC.",
+          `Maximum seconds the local Batch proxy waits for a single Batch API job before cancelling it ` +
+          `(never escalates to Standard pricing). Leave blank to use the global default ` +
+          `(currently ${globalDefaults.batchTurnTimeoutSec}s; AGY_BATCH_TURN_TIMEOUT_SEC).`,
+        group: "Advanced",
+      },
+      {
+        key: "batchCoalesceMs",
+        label: "Batch API coalescing window (ms)",
+        type: "number",
+        hint:
+          `How long to wait for other agents' turns to share one Batch API job. 0 submits immediately. ` +
+          `Leave blank for the global default (currently ${globalDefaults.batchCoalesceMs}ms; AGY_BATCH_COALESCE_MS).`,
+        group: "Advanced",
+      },
+      {
+        key: "flexMaxRetries",
+        label: "Flex retries when shed",
+        type: "number",
+        hint:
+          `Retries (with backoff) when the Flex tier sheds a request (HTTP 503). ` +
+          `Leave blank for the global default (currently ${globalDefaults.flexMaxRetries}; AGY_FLEX_MAX_RETRIES).`,
         group: "Advanced",
       },
       {

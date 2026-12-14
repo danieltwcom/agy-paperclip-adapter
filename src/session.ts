@@ -4,7 +4,8 @@
  * Paperclip persists whatever `sessionParams` the adapter returns and hands it
  * back on the next heartbeat. The stored shape is:
  *
- *   { conversationId: string, cwd: string, workspaceId?, repoUrl?, repoRef? }
+ *   { conversationId: string, cwd: string, workspaceId?, repoUrl?, repoRef?,
+ *     authMode?, swarmActive?, instructionsHash?, remoteExecution?: object }
  *
  * `cwd` is part of the identity because an agy conversation is bound to the
  * directory it was created in; resuming it elsewhere would give the model a
@@ -27,6 +28,34 @@ function asTrimmedString(value: unknown): string {
  * `conversationId` key and the generic `sessionId` key that older Paperclip
  * rows (and the legacy single-session view) use.
  */
+const STRING_KEYS = [
+  "cwd",
+  "workspaceId",
+  "repoUrl",
+  "repoRef",
+  "authMode",
+  "swarmActive",
+  "instructionsHash",
+] as const;
+
+/**
+ * Object-valued keys kept verbatim. `remoteExecution` is the execution-target
+ * identity `execute` compares before resuming; dropping it (as a string-only
+ * allowlist did) made every remote resume compare against `{}`.
+ */
+const OBJECT_KEYS = ["remoteExecution"] as const;
+
+function copyKnownKeys(from: Record<string, unknown>, to: Record<string, unknown>): void {
+  for (const key of STRING_KEYS) {
+    const value = asTrimmedString(from[key]);
+    if (value.length > 0) to[key] = value;
+  }
+  for (const key of OBJECT_KEYS) {
+    const value = asRecord(from[key]);
+    if (value && Object.keys(value).length > 0) to[key] = { ...value };
+  }
+}
+
 function readConversationId(params: Record<string, unknown>): string {
   return asTrimmedString(params.conversationId) || asTrimmedString(params.sessionId);
 }
@@ -43,10 +72,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const conversationId = readConversationId(record);
     if (conversationId.length === 0) return null;
     const params: Record<string, unknown> = { conversationId };
-    for (const key of ["cwd", "workspaceId", "repoUrl", "repoRef", "authMode", "swarmActive"]) {
-      const value = asTrimmedString(record[key]);
-      if (value.length > 0) params[key] = value;
-    }
+    copyKnownKeys(record, params);
     return params;
   },
 
@@ -55,10 +81,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const conversationId = readConversationId(params);
     if (conversationId.length === 0) return null;
     const serialized: Record<string, unknown> = { conversationId };
-    for (const key of ["cwd", "workspaceId", "repoUrl", "repoRef", "authMode", "swarmActive"]) {
-      const value = asTrimmedString(params[key]);
-      if (value.length > 0) serialized[key] = value;
-    }
+    copyKnownKeys(params, serialized);
     return serialized;
   },
 
