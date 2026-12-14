@@ -78,6 +78,7 @@ import {
   buildResultJson,
   describeAttemptFailure,
   resolveReportedServiceTier,
+  resolveRunUsage,
   type PreviousAttemptSummary,
 } from "./result.js";
 import {
@@ -386,6 +387,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
   const storedSwarmActive = asString(runtimeSessionParams.swarmActive, "") === "true";
   const storedInstructionsHash = asString(runtimeSessionParams.instructionsHash, "");
   const storedRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
+  const storedConversationUsage = runtimeSessionParams.conversationUsage;
 
   const effectiveStoredAuthMode: AgyAuthMode | "" =
     storedAuthMode === "gemini" || storedAuthMode === "account"
@@ -671,12 +673,25 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       canceller.clearProcess();
 
       const parsedAttempt = parseAgyJsonl(proc.stdout);
+      // agy totals the whole conversation on a resumed run; bill this run only.
+      const runUsage = resolveRunUsage({
+        resumed: resumeConversationId !== null,
+        resultUsage: parsedAttempt.resultUsage,
+        stepUsage: parsedAttempt.stepUsage,
+        baseline:
+          resumeConversationId !== null && resumeConversationId === storedConversationId
+            ? storedConversationUsage
+            : null,
+      });
+      parsedAttempt.usage = runUsage.usage;
       await reportUsage(attemptId, parsedAttempt.usage, attemptAuthMode, attemptModel, true);
 
       const statsSnapshot: GeminiProxyStats | null = proxyLease ? { ...proxyLease.stats } : null;
       return {
         proc,
         parsed: parsedAttempt,
+        conversationUsage: runUsage.conversationUsage,
+        usageBasis: runUsage.basis,
         authMode: attemptAuthMode,
         model: attemptModel,
         proxyStats: statsSnapshot,
@@ -706,6 +721,34 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
     previousAttempts: PreviousAttemptSummary[],
   ): AdapterExecutionResult => {
     const { proc, parsed } = attempt;
+    // On a resumed conversation agy's own result totals (usage, num_turns,
+    // duration_seconds) cover the whole conversation. Keep them under
+    // conversation_totals and put this run's usage where readers expect it.
+    const resultJsonFor = (a: Attempt): Record<string, unknown> => {
+      const json = buildResultJson(a.parsed, a.proc.stdout, a.proc.stderr, previousAttempts);
+      if (a.usageBasis === "result" || !a.parsed.resultEvent) return json;
+      const runUsage = a.parsed.usage;
+      return {
+        ...json,
+        conversation_totals: {
+          usage: a.parsed.resultEvent.usage ?? null,
+          num_turns: a.parsed.numTurns,
+          duration_seconds: a.parsed.durationSeconds,
+        },
+        run_usage_basis: a.usageBasis,
+        ...(runUsage
+          ? {
+              usage: {
+                input_tokens: runUsage.inputTokens,
+                output_tokens: runUsage.outputTokens,
+                ...(typeof runUsage.cachedInputTokens === "number"
+                  ? { cache_read_tokens: runUsage.cachedInputTokens }
+                  : {}),
+              },
+            }
+          : {}),
+      };
+    };
     const usage = addUsage(carriedUsage, parsed.usage);
     const requiresAuth = detectAgyAuthRequired({
       stdout: proc.stdout,
@@ -740,6 +783,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
             : !isRetry && canResume && storedInstructionsHash
               ? { instructionsHash: storedInstructionsHash }
               : {}),
+          ...(attempt.conversationUsage ? { conversationUsage: { ...attempt.conversationUsage } } : {}),
           ...(workspaceId ? { workspaceId } : {}),
           ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
@@ -796,7 +840,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         billingType,
         ...(pricingContext ? { pricingContext } : {}),
         ...costFields,
-        resultJson: buildResultJson(parsed, proc.stdout, proc.stderr, previousAttempts),
+        resultJson: resultJsonFor(attempt),
       };
     }
 
@@ -819,7 +863,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         billingType,
         ...(pricingContext ? { pricingContext } : {}),
         ...costFields,
-        resultJson: buildResultJson(parsed, proc.stdout, proc.stderr, previousAttempts),
+        resultJson: resultJsonFor(attempt),
       };
     }
 
@@ -854,7 +898,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       ...(pricingContext ? { pricingContext } : {}),
       ...costFields,
       ...(failed && quotaExhausted && quotaRetryNotBefore ? { retryNotBefore: quotaRetryNotBefore } : {}),
-      resultJson: buildResultJson(parsed, proc.stdout, proc.stderr, previousAttempts),
+      resultJson: resultJsonFor(attempt),
       summary: parsed.summary,
       clearSession: failed && resolvedConversationId === null && storedConversationId.length > 0,
     };
