@@ -37,6 +37,8 @@ Core fields:
 - env (object | string, optional): KEY=VALUE environment variables or Paperclip secret bindings
 - skillsScope (string, optional): "agent" (default) or "global"
 - skillsRootPath (string, optional): overrides the per-agent skill root
+- mcpPassthrough (boolean, optional): pass this run's Paperclip MCP servers to agy through a run-scoped config that is removed after the run (default true; local targets only)
+- apiPricing (object, optional): operator rate card for cost estimates on Gemini API key runs, e.g. { "gemini-4-neon": { "inputPerMTokUsd": 2, "outputPerMTokUsd": 12, "cachedInputPerMTokUsd": 0.2 } }
 
 Operational fields:
 - batchTurnTimeoutSec (number, optional): per-turn wait cap in seconds for Batch API jobs (global default 1800)
@@ -61,6 +63,7 @@ Global configuration (shared across all agents without per-agent edits):
   - \`AGY_COMMAND=<path-to-agy>\` (used where Paperclip calls the adapter without an agent config: model list, settings form, quota widget)
 - Or hot-reloaded file \`~/.agy-paperclip/config.json\` (no Paperclip restart required):
   \`{ "fallbackToGeminiApiKey": true, "lowCostMode": "auto" }\`
+  The file also accepts \`mcpPassthrough\` (boolean) and \`apiPricing\` (rate card), which have no environment variable.
 - Precedence: Per-agent UI setting > Environment variable > \`~/.agy-paperclip/config.json\` > built-in default.
 - Every agent's Paperclip UI dropdown dynamically displays the current effective global default inside its "Use global default (Currently: ...)" label.
 `;

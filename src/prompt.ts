@@ -56,6 +56,17 @@ export interface BuildPromptInput {
    * host, where agy runs commands in PowerShell and the bash recipe fails.
    */
   shell?: "posix" | "powershell";
+  /**
+   * Bounded history from Paperclip's `ctx.getFreshSessionHandoff()`, used only
+   * when this turn starts a fresh conversation and the wake context carries no
+   * `paperclipSessionHandoffMarkdown` of its own.
+   */
+  freshSessionHandoff?: string | null;
+  /**
+   * Paperclip's guidance for its run-scoped control tools, added when those
+   * tools were delivered to agy as an MCP server for this run.
+   */
+  runtimeToolsGuidance?: string | null;
 }
 
 export interface BuiltPrompt {
@@ -262,7 +273,12 @@ export async function buildAgyPrompt(input: BuildPromptInput): Promise<BuiltProm
     ? ""
     : renderTemplate(promptTemplate, templateData);
 
-  const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
+  const contextHandoff = asString(context.paperclipSessionHandoffMarkdown, "").trim();
+  const freshHandoff = !conversationId ? (input.freshSessionHandoff ?? "").trim() : "";
+  const sessionHandoffNote = contextHandoff || freshHandoff;
+  if (!contextHandoff && freshHandoff) {
+    notes.push("Added Paperclip's fresh-session handoff (history from the previous session) to the prompt.");
+  }
   const paperclipEnvNote = renderPaperclipEnvNote(env);
   const apiAccessNote = renderApiAccessNote(env, input.shell ?? "posix");
 
@@ -311,6 +327,8 @@ export async function buildAgyPrompt(input: BuildPromptInput): Promise<BuiltProm
     notes.push("Resuming an active Antigravity Swarm conversation without re-sending /swarm.");
   }
 
+  const runtimeToolsNote = (input.runtimeToolsGuidance ?? "").trim();
+
   const joined = joinPromptSections([
     instructionsPrefix,
     renderedBootstrapPrompt,
@@ -318,6 +336,7 @@ export async function buildAgyPrompt(input: BuildPromptInput): Promise<BuiltProm
     sessionHandoffNote,
     paperclipEnvNote,
     apiAccessNote,
+    runtimeToolsNote,
     swarmGuidanceNote,
     renderedPrompt,
   ]);
@@ -335,7 +354,7 @@ export async function buildAgyPrompt(input: BuildPromptInput): Promise<BuiltProm
       bootstrapPromptChars: renderedBootstrapPrompt.length,
       wakePromptChars: wakePrompt.length,
       sessionHandoffChars: sessionHandoffNote.length,
-      runtimeNoteChars: paperclipEnvNote.length + apiAccessNote.length + swarmGuidanceNote.length,
+      runtimeNoteChars: paperclipEnvNote.length + apiAccessNote.length + runtimeToolsNote.length + swarmGuidanceNote.length,
       heartbeatPromptChars: renderedPrompt.length,
     },
     notes,

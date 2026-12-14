@@ -39,3 +39,36 @@ jobs:
         # An explicit tag keeps the dry run from failing when the registry's
         # "latest" for this name is a higher version than package.json.
         run: npm publish --dry-run --tag ci-dry-run
+
+  latest-sdk:
+    # The dependency range is open-ended, so a fresh install can pull a newer
+    # Paperclip SDK than the lockfile. Build and test against the newest one so
+    # an interface change shows up here first.
+    name: build + test (latest Paperclip SDK)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install the latest Paperclip SDK
+        run: npm install --no-save @paperclipai/adapter-utils@latest
+
+      - name: Show SDK version
+        run: npm ls @paperclipai/adapter-utils
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test

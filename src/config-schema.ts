@@ -185,6 +185,14 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         group: "Runtime",
       },
       {
+        key: "mcpPassthrough",
+        label: "Pass Paperclip MCP servers to agy",
+        type: "toggle",
+        default: true,
+        hint: "Writes this run's Paperclip MCP servers to a run-scoped .agents/mcp_config.json outside the workspace and removes it when the run ends. Local execution targets only.",
+        group: "Runtime",
+      },
+      {
         key: "disableSlashCommands",
         label: "Disable slash commands and skill expansion",
         type: "toggle",

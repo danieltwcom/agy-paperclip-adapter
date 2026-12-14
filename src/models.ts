@@ -12,6 +12,9 @@
  */
 
 import type { AdapterModel } from "@paperclipai/adapter-utils";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 import {
   DEFAULT_EFFORT_LEVELS,
@@ -492,4 +495,59 @@ export function inferModelProvider(model: string): string {
     return "openai";
   }
   return "google";
+}
+
+/** agy's own user settings file (holds the model picked in the TUI). */
+export function defaultAgySettingsPath(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.AGY_SETTINGS_PATH?.trim();
+  return override || path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
+}
+
+/**
+ * agy saves the model by display name with the effort in brackets, e.g.
+ * "Gemini 4 Neon (XHigh)". Match it against the live model labels first, then
+ * fall back to the id agy's naming implies ("gemini-4-neon-xhigh").
+ */
+export function agyDisplayNameToModelId(displayName: string, known: AdapterModel[] = models): string {
+  const name = displayName.trim();
+  if (!name) return "";
+  const normalized = name.toLowerCase();
+  for (const entry of known) {
+    const label = entry.label.replace(/\s*\[[^\]]*\]\s*$/, "").trim().toLowerCase();
+    if (label === normalized || entry.id.toLowerCase() === normalized) return entry.id;
+  }
+  return normalized
+    .replace(/[()]/g, " ")
+    .replace(/[^a-z0-9.]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/** Paperclip `detectModel()`: the model currently selected in agy's settings. */
+export async function detectAgyModel(opts?: {
+  settingsPath?: string;
+}): Promise<{ model: string; provider: string; source: string; candidates?: string[] } | null> {
+  const settingsPath = opts?.settingsPath ?? defaultAgySettingsPath();
+  let raw: string;
+  try {
+    raw = await fs.readFile(settingsPath, "utf8");
+  } catch {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const rec = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  const displayName = typeof rec.model === "string" ? rec.model : "";
+  const model = agyDisplayNameToModelId(displayName);
+  if (!model) return null;
+  const candidates = models.filter((m) => m.id !== DEFAULT_AGY_MODEL).map((m) => m.id);
+  return {
+    model,
+    provider: inferModelProvider(model),
+    source: settingsPath,
+    ...(candidates.length > 0 ? { candidates } : {}),
+  };
 }

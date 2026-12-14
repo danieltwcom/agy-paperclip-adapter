@@ -43,7 +43,7 @@ async function createFakeAgy(dir, body) {
     js,
     `{
   const a = process.argv.slice(2);
-  if (a.includes("--version") || a.includes("--help") || a.at(-1) === "models" || a.at(-1) === "usage") process.exit(0);
+  if (a.includes("--version") || a.includes("--help") || a.at(-1) === "models" || a.at(-1) === "usage" || a.at(-2) === "usage") process.exit(0);
 }
 ${body}`,
   );

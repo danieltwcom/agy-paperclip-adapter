@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### Added
+
+- Paperclip MCP passthrough: runtime MCP servers and Paperclip's run-scoped control
+  tools are written to a run-scoped `.agents/mcp_config.json` outside the workspace,
+  passed with `--add-dir`, and removed when the run ends. Toggle with `mcpPassthrough`.
+- `retryNotBefore` on runs that fail on account quota with no fallback, taken from
+  `agy usage` (or a 15-minute cooldown when no reset time is known).
+- Cancellation through the host's abort signal: agy is stopped (process group, then
+  kill after `graceSec`; `taskkill` on Windows) and the run returns `cancelled`
+  without retrying.
+- Estimated `costUsd` on Gemini API key runs from an operator rate card (`apiPricing`),
+  halved for Batch and Flex.
+- `agy usage --json` for quota (text table kept as a fallback) and `agy login --status`
+  in **Test environment**.
+- Fresh-session handoff from the host when a conversation starts fresh.
+- Structured runtime events (`agy.quota.fallback`, `agy.quota.exhausted`,
+  `agy.mcp.passthrough`, `agy.skills.sync_warning`) and usage checkpoints.
+- `detectModel()` reads the model selected in agy's settings.
+- CI job that builds and tests against the latest Paperclip SDK.
+
+### Changed
+
+- Requires `@paperclipai/adapter-utils` 2026.1207.0 or newer to build. That SDK no
+  longer has model profiles; the "cheap" profile is still exported for older hosts.
+- Lockfile refreshed, which clears the zod advisory GHSA-mrhx-c7xc-m3w5.
+- Everything from the first December review below ships in this version.
+
 ### Fixed
 
 - Quota, auth, network and lost-conversation detection no longer scans tool output or

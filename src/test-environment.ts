@@ -25,6 +25,7 @@ import {
   resolveGeminiApiKey,
 } from "./config-env.js";
 import { ADAPTER_TYPE, AGY_INSTALL_HINT } from "./constants.js";
+import { parseApiPricingTable } from "./cost.js";
 import { execAgyFile } from "./exec.js";
 import {
   defaultGlobalConfigPath,
@@ -70,6 +71,33 @@ function describeError(err: unknown): string {
   return String(err);
 }
 
+export type AgyLoginStatus = "signed_in" | "signed_out" | "unknown";
+
+/**
+ * `agy login --status` (agy 1.5.x) exits 0 when signed in and 1 otherwise.
+ * Older builds reject the flag, so an "unknown flag" error, or any other
+ * failure, reads as "unknown" and the caller falls back to `agy models`.
+ */
+export async function probeAgyLoginStatus(
+  command: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ status: AgyLoginStatus; detail: string | null }> {
+  try {
+    const { stdout } = await execAgyFile(command, ["login", "--status"], { env, timeout: 15_000 });
+    return { status: "signed_in", detail: stdout.trim().split(/\r?\n/)[0] ?? null };
+  } catch (err) {
+    const rec = err as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    const output = `${typeof rec.stdout === "string" ? rec.stdout : ""}\n${typeof rec.stderr === "string" ? rec.stderr : ""}`;
+    if (/flags? provided but not defined|unknown (?:flag|option)/i.test(output)) {
+      return { status: "unknown", detail: null };
+    }
+    if (rec.code === 1) {
+      return { status: "signed_out", detail: output.trim().split(/\r?\n/)[0] || null };
+    }
+    return { status: "unknown", detail: describeError(err) };
+  }
+}
+
 export async function testEnvironment(
   ctx: AdapterEnvironmentTestContext,
 ): Promise<AdapterEnvironmentTestResult> {
@@ -109,6 +137,16 @@ export async function testEnvironment(
       level: "warn",
       message: `Ignoring ${globalConfigPath}: ${globalConfigError}`,
       hint: "Fix the JSON so global defaults (auth method, fallback, low-cost mode, swarm) apply.",
+    });
+  }
+
+  const invalidPricing = parseApiPricingTable(ctx.config.apiPricing).invalid;
+  if (invalidPricing.length > 0) {
+    checks.push({
+      code: "agy_api_pricing_invalid",
+      level: "warn",
+      message: `Ignoring apiPricing entries without valid rates: ${invalidPricing.join(", ")}`,
+      hint: "Each entry needs inputPerMTokUsd and outputPerMTokUsd (USD per million tokens); cachedInputPerMTokUsd is optional.",
     });
   }
 
@@ -244,6 +282,22 @@ export async function testEnvironment(
       const accountSettingsArgs =
         explicitSettings.length > 0 ? explicitSettings : ["--settings", AGY_ACCOUNT_SETTINGS_JSON];
       let accountAuthOk = false;
+      const login = explicitSettings.length === 0 ? await probeAgyLoginStatus(command, probeEnv) : null;
+      if (login?.status === "signed_out") {
+        checks.push({
+          code: "agy_login_required",
+          level: prefs.fallbackToGeminiApiKey && hasGeminiKey ? "warn" : "error",
+          message: "agy is not signed in to a Google account (`agy login --status`).",
+          ...(login.detail ? { detail: login.detail } : {}),
+          hint: "Run `agy login` on this machine (or `agy login --no-browser` over SSH), then re-test.",
+        });
+      } else if (login?.status === "signed_in") {
+        checks.push({
+          code: "agy_login_ok",
+          level: "info",
+          message: "agy is signed in to a Google account.",
+        });
+      }
       try {
         const { stdout } = await execAgyFile(command, [...accountSettingsArgs, "models"], {
           env: probeEnv,
