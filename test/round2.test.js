@@ -707,5 +707,6 @@ test("detectAgyModel reads the model from agy's settings file", async () => {
 test("the adapter module exposes the new hooks", () => {
   const adapter = createServerAdapter();
   assert.equal(typeof adapter.detectModel, "function");
+  assert.equal(adapter.runtimeToolDelivery, "native_mcp");
   assert.equal(typeof adapter.getQuotaWindows, "function");
 });

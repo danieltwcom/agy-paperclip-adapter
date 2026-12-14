@@ -91,6 +91,10 @@ export function createServerAdapter(): ServerAdapterModule {
     listSkills,
     syncSkills,
     supportsLocalAgentJwt: true,
+    // Paperclip's run-scoped control tools arrive as an MCP server in the
+    // run's .agents/mcp_config.json (verified against agy 1.5.30: a headless
+    // run loads that file from any --add-dir root and sends its headers).
+    runtimeToolDelivery: "native_mcp",
     supportsInstructionsBundle: true,
     instructionsPathKey: "instructionsFilePath",
     requiresMaterializedRuntimeSkills: true,

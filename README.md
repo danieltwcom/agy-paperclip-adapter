@@ -179,6 +179,9 @@ written into your repository or into agy's global `~/.gemini/config/mcp_config.j
 - The file holds bearer tokens, so it is created owner-only and deleted when the run
   ends, however it ends. Folders left by a crashed process are swept after 24 hours.
 - agy only supports Streamable HTTP for remote servers, which is what Paperclip serves.
+- Checked against agy 1.5.30: a headless run loads the file from any `--add-dir` root
+  and sends the configured `Authorization` header. agy does not report an unreachable
+  MCP server in its output, and `agy mcp list` does not show these per-run servers.
 - Turn it off per agent with **Pass Paperclip MCP servers to agy**, or for every agent
   with `"mcpPassthrough": false` in `~/.agy-paperclip/config.json`.
 - Remote execution targets are skipped: the file would be written on the wrong machine.
