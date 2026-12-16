@@ -32,6 +32,26 @@ test("parses a simple run: conversation id, status, response, usage", () => {
   assert.ok(isAgySuccessResult(parsed));
 });
 
+test("summary keeps the whole multi-line response, not just its first line", () => {
+  // Paperclip posts the run summary as the chat/task reply when the agent did
+  // not comment itself, so a first-line summary cut replies to their lead-in.
+  const response = "\nFound **four drags**:\n\n### 1. Scoped tests\n- run lint_v2\n\n### 2. Prune worktrees\n";
+  const jsonl = [
+    '{"event":"init","conversation_id":"c-multi","init":{"cwd":"/tmp/x","tools":[]}}',
+    JSON.stringify({ event: "result", result: { conversation_id: "c-multi", status: "SUCCESS", response } }),
+  ].join("\n");
+  const parsed = parseAgyJsonl(jsonl);
+  assert.equal(
+    parsed.summary,
+    "Found **four drags**:\n\n### 1. Scoped tests\n- run lint_v2\n\n### 2. Prune worktrees",
+  );
+});
+
+test("summary is null when the response is blank", () => {
+  const jsonl = JSON.stringify({ event: "result", result: { conversation_id: "c-blank", status: "SUCCESS", response: " \n\n " } });
+  assert.equal(parseAgyJsonl(jsonl).summary, null);
+});
+
 test("concatenates assistant text deltas in order", () => {
   const parsed = parseAgyJsonl(TOOL_RUN);
   assert.equal(parsed.assistantText, "I have created probe.txt and read it back.");

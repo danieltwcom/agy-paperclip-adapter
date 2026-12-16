@@ -130,12 +130,14 @@ function readResultError(result: Record<string, unknown>): string | null {
   return null;
 }
 
-function firstLine(text: string): string | null {
-  const line = text
-    .split(/\r?\n/)
-    .map((value) => value.trim())
-    .find(Boolean);
-  return line ?? null;
+/**
+ * The run summary is the whole response. Paperclip posts it as the chat or
+ * task reply when the agent did not comment itself, so a shortened summary
+ * (e.g. only the first line) shows up as a cut-off message.
+ */
+function fullText(text: string): string | null {
+  const trimmed = text.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function parseJsonObjectSafe(text: string | null): Record<string, unknown> | null {
@@ -417,7 +419,7 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
   }
 
   const responseText = parsed.response ?? parsed.assistantText;
-  parsed.summary = firstLine(responseText);
+  parsed.summary = fullText(responseText);
 
   if (!parsed.errorMessage && parsed.status !== null && parsed.status !== AGY_SUCCESS_STATUS) {
     parsed.errorMessage = `agy finished with status ${parsed.status}`;
