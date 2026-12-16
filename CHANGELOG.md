@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The run summary is now the whole agy response instead of its first line. Paperclip
+  posts that summary as the chat or task reply when the agent did not comment itself,
+  so multi-line answers showed up cut to their opening line (e.g. `### 1. Completed`).
 - Resumed conversations no longer report agy's running conversation total as one run's
   usage (runs were logged at millions of input tokens). The per-run figure is the result
   minus the total stored after the previous run, or the summed step usage.
