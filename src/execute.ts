@@ -793,15 +793,21 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         }
       : null;
 
+    // A 429 that the live quota reading showed was only a rate limit, not an
+    // empty bucket. Paperclip should retry it shortly, not wait for a reset.
+    const rateLimited = quotaRateLimited && quotaExhausted;
     const classifyErrorCode = (): string | null => {
       if (proc.errorCode) return proc.errorCode;
       if (requiresAuth) return "agy_auth_required";
+      if (rateLimited) return "agy_rate_limited";
       if (quotaExhausted) return "agy_quota_exhausted";
       if (networkUnavailable) return "agy_network_unavailable";
       return null;
     };
 
-    const errorFamily = quotaExhausted
+    const errorFamily = rateLimited
+      ? ("transient_upstream" as const)
+      : quotaExhausted
       ? ("provider_quota" as const)
       : networkUnavailable
         ? ("transient_upstream" as const)
@@ -956,6 +962,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
   };
 
   let quotaRetryNotBefore: string | null = null;
+  let quotaRateLimited = false;
 
   if (
     conversationId &&
@@ -988,11 +995,17 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
     isAttemptFailed(latest) &&
     latestQuotaExhausted
   ) {
-    // The reset time comes from `agy usage` when it runs here, otherwise from
-    // the run output (or a 15-minute cooldown). Remote targets have their own
+    // The live `agy usage` reading decides whether this was a real exhaustion
+    // (reset time from that reading, else the run output or a 15-minute
+    // cooldown) or only a rate limit with quota left. Remote targets have their own
     // agy account, so the local quota cache is left alone for them.
     const recorded = executionTargetIsRemote
-      ? { reason: null, resetAt: resolveResetFromRunOutput(latest.proc.stdout, latest.proc.stderr) }
+      ? {
+          reason: null,
+          resetAt: resolveResetFromRunOutput(latest.proc.stdout, latest.proc.stderr),
+          remainingPct: null,
+          rateLimited: false,
+        }
       : await recordRuntimeQuotaExhaustion({
           bucket: quotaBucket,
           command,
@@ -1000,7 +1013,24 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
           stdout: latest.proc.stdout,
           stderr: latest.proc.stderr,
         });
-    if (fallbackAllowed) {
+    if (recorded.rateLimited) {
+      // Google sends the same 429 for a short rate limit and an empty bucket.
+      // The live reading says quota is left, so this is not worth paid usage
+      // and must not park other agents on the API key.
+      quotaRateLimited = true;
+      quotaRetryNotBefore = recorded.resetAt;
+      await emitEvent("agy.rate_limited", "warn", `${recorded.reason}.`, {
+        bucket: quotaBucket,
+        remainingPct: recorded.remainingPct,
+        retryAt: recorded.resetAt,
+      });
+      await onLog(
+        "stdout",
+        `[paperclip] ${recorded.reason}. Not treating this as quota exhaustion` +
+          (fallbackAllowed ? " and not falling back to the Gemini API key" : "") +
+          ".\n",
+      );
+    } else if (fallbackAllowed) {
       await emitEvent(
         "agy.quota.fallback",
         "warn",
