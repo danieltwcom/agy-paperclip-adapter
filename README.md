@@ -206,6 +206,10 @@ agent's auth method is `gemini`, or when **Fallback to Gemini API key** is enabl
 - **When fallback triggers:** proactively, when the shared quota cache says the
   account bucket for the model is at 0%; or reactively, when an account run fails and
   agy's own diagnostics report quota exhaustion. The run is then retried once on the key.
+  Google returns the same 429 / `RESOURCE_EXHAUSTED` for a short rate limit, so a live
+  `agy usage` reading decides: if the bucket still has quota, the run fails with
+  `agy_rate_limited` and a short `retryNotBefore` (agy's `retryDelay`, else one minute),
+  with no paid retry and no shared cooldown.
 - **Which model it uses:** `fallbackModel` if set (per agent, or `AGY_FALLBACK_MODEL`).
   Otherwise Gemini models that exist on the API are used as-is, and account-only models
   (orchestrators, Claude, GPT) map to the newest matching Gemini API family, **at the

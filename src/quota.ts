@@ -499,9 +499,68 @@ export function resolveResetFromRunOutput(
 }
 
 /**
- * Record a reactive quota exhaustion observed during a Google-account run.
- * Refreshes `agy usage` once (best-effort) to capture the authoritative reset
- * timestamp; falls back to an extracted timestamp or a 15-minute cooldown.
+ * Default wait before retrying a run that hit a short-lived rate limit (429 /
+ * RESOURCE_EXHAUSTED) while the account still had quota left.
+ */
+export const DEFAULT_RATE_LIMIT_RETRY_MS = 60 * 1000;
+/** Bounds for a retry delay scraped from agy's diagnostics. */
+const MIN_RATE_LIMIT_RETRY_MS = 5 * 1000;
+const MAX_RATE_LIMIT_RETRY_MS = 15 * 60 * 1000;
+
+const RETRY_DELAY_RES: RegExp[] = [
+  // google.rpc.RetryInfo as JSON: "retryDelay": "20s" / "retryDelay":"1.5s"
+  /retry[_\s-]?delay["'\s:=]*(\d+(?:\.\d+)?)\s*s\b/i,
+  // Plain text: "retry in 20s", "retry after 30 seconds", "try again in 45s"
+  /(?:retry|try\s+again)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)\b/i,
+];
+
+/**
+ * Retry delay for a rate-limited run: the delay agy's own diagnostics ask for
+ * (clamped to 5s..15min), otherwise one minute. Tool output and assistant text
+ * are never read (see extractAgyDiagnosticText).
+ */
+export function resolveRateLimitRetryAt(
+  stdout: string | null | undefined,
+  stderr: string | null | undefined,
+  now = Date.now(),
+): string {
+  let delayMs = DEFAULT_RATE_LIMIT_RETRY_MS;
+  const diagnostics = [stderr ?? "", extractAgyDiagnosticText(stdout)];
+  outer: for (const text of diagnostics) {
+    for (const re of RETRY_DELAY_RES) {
+      const match = text.match(re);
+      const seconds = match ? Number(match[1]) : Number.NaN;
+      if (Number.isFinite(seconds)) {
+        delayMs = Math.min(MAX_RATE_LIMIT_RETRY_MS, Math.max(MIN_RATE_LIMIT_RETRY_MS, Math.round(seconds * 1000)));
+        break outer;
+      }
+    }
+  }
+  return new Date(now + delayMs).toISOString();
+}
+
+export interface RuntimeQuotaRecord extends AgyBucketQuotaState {
+  /**
+   * True when the run hit a 429 / rate limit but a live `agy usage` reading
+   * shows the bucket still has quota. Nothing is recorded as exhausted then,
+   * and `resetAt` is a short retry time, not a quota reset.
+   */
+  rateLimited: boolean;
+}
+
+/**
+ * Record a reactive quota error observed during a Google-account run.
+ *
+ * Refreshes `agy usage` once (best-effort). That live reading decides what the
+ * error was:
+ *   - the bucket is at 0%: a real exhaustion, recorded with the authoritative
+ *     reset time so every agent sees it;
+ *   - the bucket still has quota: a short-lived rate limit (Google returns the
+ *     same 429 / RESOURCE_EXHAUSTED for both). The healthy reading is cached,
+ *     nothing is marked exhausted, and a short retry time is returned, so one
+ *     throttled request does not park every agent on the paid API key;
+ *   - no reading: treated as exhaustion with a scraped reset time or a
+ *     15-minute cooldown, as before.
  */
 export async function recordRuntimeQuotaExhaustion(opts: {
   bucket: AgyQuotaBucket;
@@ -512,7 +571,7 @@ export async function recordRuntimeQuotaExhaustion(opts: {
   stateFilePath?: string;
   now?: number;
   probeFn?: () => Promise<AgyQuotaSnapshot | null>;
-}): Promise<AgyBucketQuotaState> {
+}): Promise<RuntimeQuotaRecord> {
   const now = opts.now ?? Date.now();
   const stateFilePath = opts.stateFilePath ?? defaultQuotaStatePath();
   const useDefaultCache = !opts.stateFilePath;
@@ -521,6 +580,31 @@ export async function recordRuntimeQuotaExhaustion(opts: {
     ? await opts.probeFn()
     : await probeAccountUsage({ command: opts.command, env: opts.env, timeoutMs: 10_000 });
   const probedBucket = probed?.buckets[opts.bucket];
+
+  if (
+    probed &&
+    probedBucket &&
+    !probedBucket.exhausted &&
+    typeof probedBucket.remainingPct === "number" &&
+    probedBucket.remainingPct > 0
+  ) {
+    // Keep the healthy reading so the proactive check stays on the account.
+    const existingDisk = await readSnapshotFromDisk(stateFilePath);
+    const base = useDefaultCache ? memorySnapshot ?? existingDisk : existingDisk;
+    const merged = mergeSnapshots(base, probed);
+    if (useDefaultCache) memorySnapshot = merged;
+    await writeSnapshotToDisk(stateFilePath, merged);
+    const retryAt = resolveRateLimitRetryAt(opts.stdout, opts.stderr, now);
+    return {
+      ...probedBucket,
+      exhausted: false,
+      resetAt: retryAt,
+      reason:
+        `${formatQuotaBucketName(opts.bucket)} request was rate limited, ` +
+        `but ${probedBucket.remainingPct}% of the quota is left (retry after ${retryAt})`,
+      rateLimited: true,
+    };
+  }
 
   let resetAt: string | null = null;
   if (probedBucket?.exhausted && probedBucket.resetAt) {
@@ -555,7 +639,7 @@ export async function recordRuntimeQuotaExhaustion(opts: {
     memorySnapshot = merged;
   }
   await writeSnapshotToDisk(stateFilePath, merged);
-  return state;
+  return { ...state, rateLimited: false };
 }
 
 /** Reset in-memory quota cache (used in tests). */

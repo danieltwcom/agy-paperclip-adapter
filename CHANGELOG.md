@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A short rate limit (429 / `RESOURCE_EXHAUSTED`) is no longer treated as the account
+  quota running out when a live `agy usage` reading shows quota left. Before, it put
+  every agent on a 15-minute shared cooldown and, with fallback on, moved them all to
+  the paid Gemini API key. Such runs now fail with `agy_rate_limited`
+  (`transient_upstream`) and a short `retryNotBefore`, and the healthy reading is kept.
 - The run summary is now the whole agy response instead of its first line. Paperclip
   posts that summary as the chat or task reply when the agent did not comment itself,
   so multi-line answers showed up cut to their opening line (e.g. `### 1. Completed`).
