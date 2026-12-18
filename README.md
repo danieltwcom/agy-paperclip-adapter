@@ -31,8 +31,9 @@ On top of the `gemini_local` feature set it adds:
 
 ## Requirements
 
-- Paperclip with external adapter support. Building needs `@paperclipai/adapter-utils`
-  2026.1207.0 or newer (CI also builds against the latest release).
+- Paperclip with external adapter support. `@paperclipai/adapter-utils` is a peer
+  dependency: 2026.1207.0 or newer works, and a checkout builds against 2026.1214.0 so
+  it matches current Paperclip (CI also builds against the latest release).
 - Node.js >= 24.11.0
 - `agy` on `PATH`, already signed in to Antigravity. agy 1.5.22 or newer is
   recommended: older versions still run, but quota is read from the text table of
@@ -103,7 +104,7 @@ what it currently is.
 |---|---|---|
 | `command` | `agy` | Executable name or absolute path (`AGY_COMMAND` on the host sets the default) |
 | `modelProvider` | `account` *(global)* | Authentication method: `account` = local Google account login, `gemini` = Google AI Studio `GEMINI_API_KEY` (billed to the key) |
-| `fallbackToGeminiApiKey` | disabled *(global)* | `enabled` retries on `GEMINI_API_KEY` when the Google account quota is exhausted. See [Cost safety](#cost-safety-and-state-files) |
+| `quotaFallback` | disabled *(global)* | `enabled` retries on `GEMINI_API_KEY` when the Google account quota is exhausted. See [Cost safety](#cost-safety-and-state-files). Formerly `fallbackToGeminiApiKey`, which is still read when `quotaFallback` is unset; it was renamed because Paperclip redacts config keys ending in `ApiKey` in its revision history |
 | `lowCostMode` | `off` *(global)* | `off` \| `auto` \| `flex` \| `batch`. Only affects key-billed runs; a no-op on the Google account |
 | `model` | `auto` | `auto` lets agy choose; otherwise any id from `agy models` (the form lists them live) |
 | `fallbackModel` | *(unset, global)* | Model used when running on the API key. Blank = keep Gemini models as-is and map account-only models automatically |
@@ -224,7 +225,7 @@ every use, so edits apply without a restart. It also takes `mcpPassthrough` and
 
 ```json
 {
-  "fallbackToGeminiApiKey": true,
+  "quotaFallback": true,
   "lowCostMode": "auto",
   "swarmMode": "on_demand",
   "mcpPassthrough": true
@@ -295,8 +296,10 @@ at a directory that does not exist in the target.
   result event totals the invocation and is used as is. On a resumed conversation agy's
   result event (usage, `num_turns`, `duration_seconds`) is a running total for the whole
   conversation, so the adapter reports the result minus the total stored after the
-  previous run, or the sum of this run's steps when no total is stored. The raw totals
-  are kept under `resultJson.conversation_totals`.
+  previous run, or the sum of this run's steps when no total is stored. `num_turns` and
+  `duration_seconds` in `resultJson` are per-run the same way (without a stored total,
+  the duration is the run's wall time). The raw totals are kept under
+  `resultJson.conversation_totals`.
 - **Billing:** reported as a Google subscription. `provider` reflects the *upstream*
   model vendor, since Antigravity also fronts Anthropic and OpenAI models.
 - **Session rotation:** when a run starts a fresh conversation and the host offers a
@@ -305,7 +308,8 @@ at a directory that does not exist in the target.
 - **Events and usage checkpoints:** quota fallback, quota exhaustion, MCP passthrough
   and skill-sync warnings are also sent as structured runtime events (`agy.*`). Usage
   is reported through the host's usage checkpoint hook while agy streams and once per
-  attempt, so a run that dies midway is still accounted for.
+  attempt, so a run that dies midway is still accounted for. Streamed checkpoints read
+  each output line once, so their cost does not grow with the length of the run.
 - **Model detection:** Paperclip can pre-fill the model from agy's own settings
   (`~/.gemini/antigravity-cli/settings.json`, override with `AGY_SETTINGS_PATH`).
 - **Sign-in check:** **Test environment** runs `agy login --status` and reports a
@@ -317,15 +321,20 @@ at a directory that does not exist in the target.
   `agy usage`, each percentage paired with the reset time of the same limit.
 - **Live transcript:** `ui-parser.cjs` renders agy's stream-json in Paperclip's run view
   (tool calls paired with their results), using Paperclip's UI parser contract 1.0.
-- **Failure classification:** auth, quota and transient-network failures get distinct
-  error codes (`agy_auth_required`, `agy_quota_exhausted`, `agy_network_unavailable`) so
-  Paperclip can retry or escalate appropriately instead of treating every failure alike.
+- **Failure classification:** auth, quota, rate-limit, print-timeout and transient-network
+  failures get distinct error codes (`agy_auth_required`, `agy_quota_exhausted`,
+  `agy_rate_limited`, `agy_print_timeout`, `agy_network_unavailable`) so Paperclip can
+  retry or escalate appropriately instead of treating every failure alike. A low AI
+  credit balance counts as quota, not auth.
   Only agy's *own* diagnostics are inspected (stderr, non-JSON stdout lines, `error`
   events and the result event's error). Tool output and assistant text are ignored, so
   an agent that reads code mentioning "429" or "unauthorized" is not misclassified.
 - **Truncated streams:** a run that never emits a result event is reported as failed
   with an explanatory message, not as a silent success, and still bills the summed
-  per-step usage it reported.
+  per-step usage it reported. Its `resultJson` keeps only the last 16 KB of stdout and
+  stderr (the run log has the rest).
+- **Skill-sync receipt:** each run logs one line naming every installed skill as
+  `name@version`, plus one line per skill that could not be installed.
 - **Retries:** a retry on the same backend (fresh conversation) adds its usage to the
   run. A retry on another backend (account quota -> API key) is recorded under
   `resultJson.previous_attempts` instead, so plan tokens are not billed as API tokens.
@@ -450,7 +459,7 @@ otherwise a 15-minute cooldown is used.
 npm install
 npm run build
 npm run typecheck
-npm test                       # 146 unit tests over captured agy fixtures, no agy needed
+npm test                       # 163 unit tests over captured agy fixtures, no agy needed
 npm run verify                 # build + test
 
 node scripts/verify-loader.mjs "$PWD"   # replays Paperclip's plugin-loader, hits live agy

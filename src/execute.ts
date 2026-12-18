@@ -62,6 +62,8 @@ import {
 import {
   detectAgyAuthRequired,
   detectAgyQuotaExhausted,
+  createAgyUsageTracker,
+  isAgyPrintTimeout,
   isAgySessionUnrecoverableError,
   isAgyTransientNetworkError,
   parseAgyJsonl,
@@ -78,6 +80,7 @@ import {
   buildResultJson,
   describeAttemptFailure,
   resolveReportedServiceTier,
+  resolveRunCounters,
   resolveRunUsage,
   type PreviousAttemptSummary,
 } from "./result.js";
@@ -388,6 +391,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
   const storedInstructionsHash = asString(runtimeSessionParams.instructionsHash, "");
   const storedRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
   const storedConversationUsage = runtimeSessionParams.conversationUsage;
+  const storedConversationTotals = runtimeSessionParams.conversationTotals;
 
   const effectiveStoredAuthMode: AgyAuthMode | "" =
     storedAuthMode === "gemini" || storedAuthMode === "account"
@@ -647,19 +651,26 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
 
       attemptSeq += 1;
       const attemptId = `${runId}:${attemptSeq}`;
-      let streamedStdout = "";
+      const liveUsage = createAgyUsageTracker();
       let lastCheckpointAt = Date.now();
       const attemptOnLog = ctx.onUsage
         ? async (stream: "stdout" | "stderr", chunk: string) => {
             await onLog(stream, chunk);
             if (stream !== "stdout") return;
-            streamedStdout += chunk;
+            liveUsage.push(chunk);
             if (Date.now() - lastCheckpointAt < USAGE_CHECKPOINT_INTERVAL_MS) return;
             lastCheckpointAt = Date.now();
-            await reportUsage(attemptId, parseAgyJsonl(streamedStdout).usage, attemptAuthMode, attemptModel, false);
+            await reportUsage(
+              attemptId,
+              liveUsage.usage({ resumed: resumeConversationId !== null }),
+              attemptAuthMode,
+              attemptModel,
+              false,
+            );
           }
         : onLog;
 
+      const attemptStartedAt = Date.now();
       const proc = await runAdapterExecutionTargetProcess(runId, executionTarget, command, args, {
         cwd,
         env: attemptEnv,
@@ -684,6 +695,15 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
             : null,
       });
       parsedAttempt.usage = runUsage.usage;
+      const resumedStored =
+        resumeConversationId !== null && resumeConversationId === storedConversationId;
+      const runCounters = resolveRunCounters({
+        resumed: resumeConversationId !== null,
+        numTurns: parsedAttempt.numTurns,
+        durationSeconds: parsedAttempt.durationSeconds,
+        baseline: resumedStored ? storedConversationTotals : null,
+        wallSeconds: (Date.now() - attemptStartedAt) / 1000,
+      });
       await reportUsage(attemptId, parsedAttempt.usage, attemptAuthMode, attemptModel, true);
 
       const statsSnapshot: GeminiProxyStats | null = proxyLease ? { ...proxyLease.stats } : null;
@@ -692,6 +712,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         parsed: parsedAttempt,
         conversationUsage: runUsage.conversationUsage,
         usageBasis: runUsage.basis,
+        runCounters,
         authMode: attemptAuthMode,
         model: attemptModel,
         proxyStats: statsSnapshot,
@@ -730,6 +751,9 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       const runUsage = a.parsed.usage;
       return {
         ...json,
+        // Per-run figures; the conversation's running totals stay below.
+        num_turns: a.runCounters.numTurns,
+        duration_seconds: a.runCounters.durationSeconds,
         conversation_totals: {
           usage: a.parsed.resultEvent.usage ?? null,
           num_turns: a.parsed.numTurns,
@@ -760,7 +784,8 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       stderr: proc.stderr,
       parsed,
     });
-    const networkUnavailable = isAgyTransientNetworkError(proc.stdout, proc.stderr);
+    const printTimedOut = isAgyPrintTimeout({ stdout: proc.stdout, stderr: proc.stderr, parsed });
+    const networkUnavailable = !printTimedOut && isAgyTransientNetworkError(proc.stdout, proc.stderr);
 
     const resolvedModel =
       attempt.model && attempt.model !== DEFAULT_AGY_MODEL ? attempt.model : null;
@@ -784,6 +809,9 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
               ? { instructionsHash: storedInstructionsHash }
               : {}),
           ...(attempt.conversationUsage ? { conversationUsage: { ...attempt.conversationUsage } } : {}),
+          ...(attempt.runCounters.conversationTotals
+            ? { conversationTotals: { ...attempt.runCounters.conversationTotals } }
+            : {}),
           ...(workspaceId ? { workspaceId } : {}),
           ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
@@ -801,6 +829,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       if (requiresAuth) return "agy_auth_required";
       if (rateLimited) return "agy_rate_limited";
       if (quotaExhausted) return "agy_quota_exhausted";
+      if (printTimedOut) return "agy_print_timeout";
       if (networkUnavailable) return "agy_network_unavailable";
       return null;
     };

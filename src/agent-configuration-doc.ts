@@ -16,7 +16,7 @@ Don't use when:
 Core fields:
 - command (string, optional): defaults to "agy" (or \`AGY_COMMAND\` on the host)
 - modelProvider (string, optional): primary authentication method — "" (inherit global default, built-in "account"), "account" (local Google account login), or "gemini" (Google AI Studio GEMINI_API_KEY)
-- fallbackToGeminiApiKey (string, optional): "" (inherit global default, built-in Disabled), "enabled" (fall back to GEMINI_API_KEY when Google account quota is exhausted), or "disabled"
+- quotaFallback (string, optional): "" (inherit global default, built-in Disabled), "enabled" (fall back to GEMINI_API_KEY when Google account quota is exhausted), or "disabled". Replaces fallbackToGeminiApiKey, which is still read when quotaFallback is unset (Paperclip redacts config keys ending in "ApiKey")
 - lowCostMode (string, optional): independent of auth method — "" (inherit global default, built-in Off), "off" (Standard), "auto" (50% off: Flex streaming -> Batch API on 503), "flex" (50% off synchronous streaming), or "batch" (50% off async Batch API with cross-agent coalescing). Strictly stays at 50% off and never escalates to Standard pricing.
 - model (string, optional): live-synced agy model id across available backends. Defaults to "auto".
 - fallbackModel (string, optional): explicit model id override when executing on Gemini API key (billed to the key). Leave blank to auto-resolve account-only models against the live Gemini API catalog, keeping the requested effort tier when it is available.

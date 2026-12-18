@@ -46,7 +46,9 @@ const STRING_KEYS = [
 // conversationUsage: agy's running usage total for the conversation after the
 // last run, used to turn the next resumed run's cumulative total into a per-run
 // figure.
-const OBJECT_KEYS = ["remoteExecution", "conversationUsage"] as const;
+// conversationTotals: agy's running num_turns / duration_seconds for the
+// conversation, used the same way for per-run turns and duration.
+const OBJECT_KEYS = ["remoteExecution", "conversationUsage", "conversationTotals"] as const;
 
 function copyKnownKeys(from: Record<string, unknown>, to: Record<string, unknown>): void {
   for (const key of STRING_KEYS) {

@@ -292,17 +292,17 @@ export function describeRunSkillSync(sync: RunSkillSync): string[] {
   const undelivered = snapshot.entries.filter(
     (entry) => entry.desired && entry.state !== "installed",
   );
+  // Installed skills go on the summary line as name@version: one line per run
+  // instead of one per skill, which made up most of the adapter's log output.
+  const installedList = delivered
+    .map((entry) => `${entry.runtimeName ?? "(unnamed)"}@${shortVersion(entry.versionId)}`)
+    .join(", ");
   const lines = [
     `${SKILL_SYNC_LOG_PREFIX} ${delivered.length}/${desiredSet.size} desired skill(s) installed` +
-      `${undelivered.length > 0 ? `, ${undelivered.length} not installed` : ""}. ` +
+      `${undelivered.length > 0 ? `, ${undelivered.length} not installed` : ""}` +
+      `${installedList ? `: ${installedList}` : ""}. ` +
       `Root: ${root.skillsHome}`,
   ];
-  for (const entry of delivered) {
-    lines.push(
-      `${SKILL_SYNC_LOG_PREFIX}   installed ${entry.runtimeName ?? "(unnamed)"} ` +
-        `version=${shortVersion(entry.versionId)} key=${entry.key}`,
-    );
-  }
   for (const entry of undelivered) {
     // A desired skill Paperclip never provided a runtime entry for arrives here
     // with no runtimeName — it is only identifiable by key, and naming it is the

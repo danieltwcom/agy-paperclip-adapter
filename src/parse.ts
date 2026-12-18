@@ -280,6 +280,10 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
   const usageByStep = new Map<number | string, { usage: UsageSummary; thinkingTokens: number | null }>();
   let anonymousUsageSeq = 0;
   let lastResponseStepIndex: number | null = null;
+  // Assistant text is built from many small deltas. Track its last character
+  // here: calling endsWith() on the growing string makes V8 flatten it on every
+  // response step, which turns a long run's parse quadratic.
+  let assistantTextEndsWithNewline = false;
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -339,11 +343,12 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
             lastResponseStepIndex !== null &&
             stepIndex !== lastResponseStepIndex &&
             parsed.assistantText.length > 0 &&
-            !parsed.assistantText.endsWith("\n")
+            !assistantTextEndsWithNewline
           ) {
             parsed.assistantText += "\n";
           }
           parsed.assistantText += step.text_delta;
+          assistantTextEndsWithNewline = step.text_delta.endsWith("\n");
           if (stepIndex !== null) lastResponseStepIndex = stepIndex;
         }
         continue;
@@ -428,6 +433,77 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
   return parsed;
 }
 
+/**
+ * Incremental usage reader for live checkpoints.
+ *
+ * Live usage updates used to re-parse everything agy had printed so far, every
+ * ten seconds, and keep a second copy of it. That work grows with the square of
+ * the run's length. This reads each line once, as it arrives, and keeps only
+ * the per-step usage (the same rules as parseAgyJsonl: the latest reading per
+ * step index, summed across steps).
+ */
+export interface AgyUsageTracker {
+  /** Feed a raw stdout chunk; partial lines are held until they complete. */
+  push(chunk: string): void;
+  /**
+   * Usage so far. On a resumed conversation agy's result event is a running
+   * total for the whole conversation, so pass `resumed` to always use the
+   * summed steps.
+   */
+  usage(opts?: { resumed?: boolean }): UsageSummary | undefined;
+}
+
+export function createAgyUsageTracker(): AgyUsageTracker {
+  const usageByStep = new Map<number | string, { usage: UsageSummary; thinkingTokens: number | null }>();
+  let anonymousUsageSeq = 0;
+  let resultUsage: UsageSummary | undefined;
+  let pending = "";
+
+  const readLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    // Only lines that carry usage matter; skip the JSON parse for the rest.
+    if (!line.startsWith("{") || !line.includes('"usage"')) return;
+    let event: Record<string, unknown> | null;
+    try {
+      event = asRecord(JSON.parse(line));
+    } catch {
+      return;
+    }
+    if (!event) return;
+    const kind = asTrimmedString(event.event);
+    if (kind === "step_update") {
+      const step = asRecord(event.step_update);
+      const stepUsage = step ? readUsage(step.usage) : null;
+      if (step && stepUsage) {
+        const usageKey = asFiniteNumber(step.step_index) ?? `anon-${anonymousUsageSeq++}`;
+        usageByStep.set(usageKey, stepUsage);
+      }
+    } else if (kind === "result") {
+      const result = asRecord(event.result);
+      const read = result ? readUsage(result.usage) : null;
+      if (read) resultUsage = read.usage;
+    }
+  };
+
+  return {
+    push(chunk: string) {
+      const text = pending + chunk;
+      const lastNewline = text.lastIndexOf("\n");
+      if (lastNewline === -1) {
+        pending = text;
+        return;
+      }
+      pending = text.slice(lastNewline + 1);
+      for (const line of text.slice(0, lastNewline).split("\n")) readLine(line);
+    },
+    usage(opts) {
+      if (!opts?.resumed && resultUsage) return resultUsage;
+      if (usageByStep.size === 0) return undefined;
+      return sumStepUsage([...usageByStep.values()]).usage;
+    },
+  };
+}
+
 /** True when the run reached a result event that reported success. */
 export function isAgySuccessResult(parsed: AgyParsedStream): boolean {
   return parsed.status === AGY_SUCCESS_STATUS;
@@ -458,6 +534,17 @@ const QUOTA_PATTERNS: RegExp[] = [
   /too\s+many\s+requests/i,
   /\b429\b/,
 ];
+
+// "Your AI credits balance is too low" is a quota condition. Its wording can
+// also trip an auth pattern, and quota must win so the run gets a retry time.
+const CREDIT_PATTERNS: RegExp[] = [
+  /\bcredits?\s+balance\s+is\s+too\s+low/i,
+  /\binsufficient\s+(?:ai\s+)?credits?\b/i,
+];
+
+// agy's own --print-timeout firing ("print timeout after 28m30s"). It is a
+// timeout, not a network failure, even when the text mentions a deadline.
+const PRINT_TIMEOUT_PATTERNS: RegExp[] = [/\bprint[\s_-]?timeout\b/i];
 
 const TRANSIENT_PATTERNS: RegExp[] = [
   /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)\b/,
@@ -491,8 +578,21 @@ const SESSION_UNRECOVERABLE_PATTERNS: RegExp[] = [
  *   - the error fields of the `result` event.
  * Tool outputs and assistant text deltas are deliberately excluded.
  */
+// The auth, quota, network and session checks all read the same stdout at the
+// end of a run. Remember the last answer so the transcript is parsed once.
+let lastDiagnosticInput: string | null = null;
+let lastDiagnosticOutput = "";
+
 export function extractAgyDiagnosticText(stdout: string | null | undefined): string {
   if (!stdout) return "";
+  if (stdout === lastDiagnosticInput) return lastDiagnosticOutput;
+  const text = computeAgyDiagnosticText(stdout);
+  lastDiagnosticInput = stdout;
+  lastDiagnosticOutput = text;
+  return text;
+}
+
+function computeAgyDiagnosticText(stdout: string): string {
   const out: string[] = [];
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -555,14 +655,28 @@ export function detectAgyAuthRequired(input: {
   parsed?: AgyParsedStream | null;
 }): { requiresAuth: boolean } {
   const resultError = input.parsed?.errorMessage ?? null;
+  const diagnostics = extractAgyDiagnosticText(input.stdout);
+  if (matchesAny(CREDIT_PATTERNS, diagnostics, input.stderr, resultError)) {
+    return { requiresAuth: false };
+  }
   return {
-    requiresAuth: matchesAny(
-      AUTH_PATTERNS,
-      extractAgyDiagnosticText(input.stdout),
-      input.stderr,
-      resultError,
-    ),
+    requiresAuth: matchesAny(AUTH_PATTERNS, diagnostics, input.stderr, resultError),
   };
+}
+
+/** True when agy stopped because its own --print-timeout fired. */
+export function isAgyPrintTimeout(input: {
+  stdout?: string | null;
+  stderr?: string | null;
+  parsed?: AgyParsedStream | null;
+}): boolean {
+  const resultError = input.parsed?.errorMessage ?? null;
+  return matchesAny(
+    PRINT_TIMEOUT_PATTERNS,
+    extractAgyDiagnosticText(input.stdout),
+    input.stderr,
+    resultError,
+  );
 }
 
 export function detectAgyQuotaExhausted(input: {

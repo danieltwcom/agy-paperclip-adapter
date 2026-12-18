@@ -448,8 +448,10 @@ test("describeRunSkillSync names each installed skill and its version", async (t
   assert.ok(lines.every((line) => line.startsWith(SKILL_SYNC_LOG_PREFIX)));
   assert.match(lines[0], /1\/1 desired skill\(s\) installed/);
   assert.ok(lines[0].includes(sync.root.skillsHome));
-  // Truncated so the line stays readable, but long enough to identify a revision.
-  assert.match(lines[1], /installed alpha version=b9e4beac key=paperclipai\/paperclip\/alpha/);
+  // One line per run: each skill as name@version, the version truncated so the
+  // line stays readable but long enough to identify a revision.
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /installed: alpha@b9e4beac\. Root:/);
 });
 
 test("describeRunSkillSync reports an unpinned version rather than omitting the skill", async (t) => {
@@ -470,7 +472,7 @@ test("describeRunSkillSync reports an unpinned version rather than omitting the 
     ),
   });
 
-  assert.match(describeRunSkillSync(sync).join("\n"), /installed alpha version=unpinned/);
+  assert.match(describeRunSkillSync(sync).join("\n"), /alpha@unpinned/);
 });
 
 test("describeRunSkillSync distinguishes 'nothing assigned' from 'never ran'", () => {
