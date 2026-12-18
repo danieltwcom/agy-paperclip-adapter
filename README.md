@@ -1,6 +1,6 @@
 # agy-paperclip-adapter
 
-[![CI](https://github.com/evgemar/agy-paperclip-adapter/actions/workflows/ci.yml/badge.svg)](https://github.com/evgemar/agy-paperclip-adapter/actions/workflows/ci.yml)
+[![CI](https://github.com/danieltwcom/agy-paperclip-adapter/actions/workflows/ci.yml/badge.svg)](https://github.com/danieltwcom/agy-paperclip-adapter/actions/workflows/ci.yml)
 
 A [Paperclip](https://github.com/paperclipai/paperclip) adapter for **agy**, the Antigravity CLI.
 
@@ -12,17 +12,41 @@ conversation resume across wakes, live tool-call rendering, token accounting, an
 
 It installs as an **external adapter plugin** — no Paperclip fork or patch required.
 
+Current version: **0.3.0**, plus the unreleased fixes listed in [CHANGELOG.md](CHANGELOG.md).
+
+On top of the `gemini_local` feature set it adds:
+
+- Two authentication backends: your local Google account login (the default) or a
+  Google AI Studio `GEMINI_API_KEY`, with an opt-in fallback from the account to the
+  key when the account quota runs out.
+- A shared quota cache read from `agy usage`, so agents stop and wait for the reset
+  instead of hammering an exhausted account, and a short rate limit is not mistaken
+  for an exhausted quota.
+- Low-cost mode (Flex, Batch or Auto) for key-billed runs, at 50% of Standard pricing.
+- Paperclip skills delivered as real agy skills, per agent.
+- Paperclip MCP servers and run-scoped control tools passed to agy for each run.
+- agy's native `/swarm` coordinator, on demand or always.
+- Cancellation, Windows support, a live model list and live `--effort` / `--mode`
+  options read from the installed agy.
+
 ## Requirements
 
-- Paperclip with external adapter support (`@paperclipai/adapter-utils` >= 2026.8.0)
+- Paperclip with external adapter support. Building needs `@paperclipai/adapter-utils`
+  2026.1207.0 or newer (CI also builds against the latest release).
 - Node.js >= 24.11.0
-- `agy` on `PATH`, already signed in to Antigravity
+- `agy` on `PATH`, already signed in to Antigravity. agy 1.5.22 or newer is
+  recommended: older versions still run, but quota is read from the text table of
+  `agy usage` instead of `--json`, and **Test environment** cannot use
+  `agy login --status`.
+- Optional: a Google AI Studio `GEMINI_API_KEY`, only if you want the API key backend,
+  fallback or low-cost mode.
 
 Verify agy independently first:
 
 ```bash
 agy --version
-agy models      # must print a model table; empty output means you are not signed in
+agy login --status   # agy 1.5.x: exits 0 when signed in
+agy models           # must print a model table; empty output means you are not signed in
 ```
 
 ## Install
@@ -30,7 +54,7 @@ agy models      # must print a model table; empty output means you are not signe
 ### From a local checkout
 
 ```bash
-git clone https://github.com/<owner>/agy-paperclip-adapter.git
+git clone https://github.com/danieltwcom/agy-paperclip-adapter.git
 cd agy-paperclip-adapter
 npm install
 npm run build          # dist/ is not committed, so this step is required
@@ -42,45 +66,138 @@ Then register it in Paperclip: **Settings → Adapters → Install adapter**, ch
 Registration is an instance-admin action, so it must be done from a board session.
 Agent API tokens get `403 Board access required` on `POST /api/adapters/install`.
 
-### From npm
-
-Once published, install by package name from the same screen, or:
-
-```bash
-curl -X POST "$PAPERCLIP_API_URL/api/adapters/install" \
-  -H "Content-Type: application/json" \
-  -d '{"packageName":"agy-paperclip-adapter"}'
-```
-
 After installing, create or edit an agent and set its adapter to
 **Antigravity CLI (agy)**, then use **Test Connection** to confirm agy is installed
 and authenticated.
 
+### Not on npm
+
+This adapter is not published to npm. The unscoped name `agy-paperclip-adapter` on the
+npm registry belongs to an **unrelated package** by another author, so do not install
+it by package name: you would get different code. Install from a local checkout as
+above.
+
+### Updating
+
+```bash
+git pull
+npm install
+npm run build
+```
+
+Then restart Paperclip, or reload the agy adapter while no run is active. A reload
+picks up changes to the entry modules (`execute`, `testEnvironment`, the settings form);
+changes deeper in the adapter (argument building, parsing, the low-cost proxy) need a
+Paperclip restart, because Node keeps those modules cached.
+
 ## Configuration
+
+Fields are listed in the order of the agent settings form. Fields marked *global* can
+also be set once for every agent (see [Global defaults](#global-defaults)); leaving
+them on "Use global default" in the form inherits that value, and the dropdown shows
+what it currently is.
+
+**Runtime**
 
 | Field | Default | Notes |
 |---|---|---|
 | `command` | `agy` | Executable name or absolute path (`AGY_COMMAND` on the host sets the default) |
-| `model` | `auto` | `auto` lets agy choose; otherwise any id from `agy models` |
-| `effort` | *(unset)* | `low` \| `medium` \| `high` → `agy --effort`. Dropped automatically when `model` already encodes an effort tier (e.g. `gemini-3.8-flash-high`) — agy rejects `--model` + `--effort` together. Only `auto`, `claude-sonnet-4-6` and `claude-opus-4-6-thinking` take an explicit value today |
+| `modelProvider` | `account` *(global)* | Authentication method: `account` = local Google account login, `gemini` = Google AI Studio `GEMINI_API_KEY` (billed to the key) |
+| `fallbackToGeminiApiKey` | disabled *(global)* | `enabled` retries on `GEMINI_API_KEY` when the Google account quota is exhausted. See [Cost safety](#cost-safety-and-state-files) |
+| `lowCostMode` | `off` *(global)* | `off` \| `auto` \| `flex` \| `batch`. Only affects key-billed runs; a no-op on the Google account |
+| `model` | `auto` | `auto` lets agy choose; otherwise any id from `agy models` (the form lists them live) |
+| `fallbackModel` | *(unset, global)* | Model used when running on the API key. Blank = keep Gemini models as-is and map account-only models automatically |
+| `effort` | *(unset)* | `agy --effort`. Options are read live from `agy --help` (e.g. `low` … `max`). Dropped automatically when `model` already encodes an effort tier (e.g. `gemini-4-neon-high`), because agy rejects `--model` + `--effort` together |
+| `mode` | *(unset)* | `agy --mode`, options read live from `agy --help` (e.g. `accept-edits`, `auto`, `plan`) |
+| `cwd` | *(unset)* | Fallback working directory when no workspace is attached. Created if missing |
 | `agyAgent` | *(unset)* | Named agy agent → `agy --agent` |
-| `cwd` | *(unset)* | Fallback working directory when no workspace is attached |
+| `sandbox` | `false` | `agy --sandbox`; off because Paperclip owns the boundary |
+| `mcpPassthrough` | `true` | Pass this run's Paperclip MCP servers to agy. See [Paperclip MCP servers](#paperclip-mcp-servers) |
+| `disableSlashCommands` | `false` | `agy --disable-slash-commands`. Lifted for a turn that starts `/swarm` |
+
+**Swarm** (see [Swarm](#swarm))
+
+| Field | Default | Notes |
+|---|---|---|
+| `swarmMode` | `off` *(global)* | `off` \| `on_demand` \| `always` |
+| `swarmWorkerModel` | *(unset, global)* | Model the coordinator should give its workers |
+| `swarmMaxWorkers` | *(unset, global)* | Soft cap on concurrent workers |
+| `swarmWorkspace` | *(unset, global)* | `inherit` (shared workspace) \| `share` (per-worker working copy) \| `branch` (isolated git clone) |
+
+**Skills**
+
+| Field | Default | Notes |
+|---|---|---|
+| `skillsScope` | `agent` | `agent` = per-agent skill root delivered with an extra `--add-dir`; `global` = agy's shared `~/.gemini/config/skills` |
+| `skillsRootPath` | *(unset)* | Overrides the per-agent skill root; agy reads skills from `<root>/.agents/skills`. Ignored when `skillsScope` is `global` |
+
+**Prompt**
+
+| Field | Default | Notes |
+|---|---|---|
 | `instructionsFilePath` | *(unset)* | Markdown instructions prepended to the prompt. On a resumed conversation they are only re-sent when the file changed |
 | `promptTemplate` | Paperclip default | Overrides the heartbeat prompt |
 | `bootstrapPromptTemplate` | *(unset)* | Injected only on the first run of a conversation |
-| `skillsScope` | `agent` | `agent` = per-agent skill root delivered with an extra `--add-dir`; `global` = agy's shared `~/.gemini/config/skills` |
-| `skillsRootPath` | *(unset)* | Overrides the per-agent skill root; agy reads skills from `<root>/.agents/skills`. Ignored when `skillsScope` is `global` |
-| `sandbox` | `false` | `agy --sandbox`; off because Paperclip owns the boundary |
-| `disableSlashCommands` | `false` | `agy --disable-slash-commands` |
-| `extraArgs` | `[]` | Extra agy arguments |
-| `env` | *(unset)* | `KEY=VALUE` per line, passed to the child process |
-| `timeoutSec` | `3600` | Paperclip run timeout |
-| `graceSec` | `15` | SIGTERM grace period |
 
-Models available through Antigravity at the time of writing include Gemini 3.1 Pro,
-Gemini 3.6–3.8 Flash, Claude Sonnet 4.6, Claude Opus 4.6 and GPT-OSS 120B. The
-adapter discovers the live list from `agy models` rather than hardcoding it, so new
-models appear without an adapter release.
+**Advanced**
+
+| Field | Default | Notes |
+|---|---|---|
+| `extraArgs` | `[]` | Extra agy arguments, one per line or space separated. Unterminated quotes are reported as a warning |
+| `env` | *(unset)* | `KEY=VALUE` per line, passed to the child process. Bind `GEMINI_API_KEY` here from Paperclip Secrets |
+| `batchTurnTimeoutSec` | `1800` *(global)* | How long the Batch proxy waits for one Batch API job before cancelling it |
+| `batchCoalesceMs` | `2000` *(global)* | Window for sharing one Batch API job across agents. `0` submits at once |
+| `flexMaxRetries` | `5` *(global)* | Retries with backoff when the Flex tier sheds a request (HTTP 503) |
+| `timeoutSec` | `3600` | Paperclip run timeout. `agy --print-timeout` is derived from it |
+| `graceSec` | `15` | SIGTERM grace period |
+| `apiPricing` | *(unset)* | Not in the form; set it in the agent's JSON config or globally. See [Cost estimates](#cost-safety-and-state-files) |
+
+Number fields accept strings such as `"30"`.
+
+The model list is discovered live from `agy models` rather than hardcoded, so new models appear without an adapter
+release. On older Paperclip hosts that still read model profiles, the adapter also
+offers a "cheap" profile (`gemini-4-hydrogen-low`); Paperclip 2026.12 and newer no
+longer use profiles. Paperclip can also pre-fill a new agent's model from the one
+selected in agy's own settings.
+
+### Global defaults
+
+Paperclip's Adapters settings page has no per-adapter form, so shared defaults come from
+environment variables or a JSON file. Precedence is: per-agent setting > environment
+variable > `~/.agy-paperclip/config.json` > built-in default.
+
+Environment variables go in `~/.paperclip/instances/default/.env` or the host
+environment, and need a Paperclip restart:
+
+| Variable | Values |
+|---|---|
+| `AGY_AUTH_METHOD` | `account` (default) \| `gemini` |
+| `AGY_FALLBACK_TO_GEMINI_API_KEY` | `true` \| `false` (default) |
+| `AGY_LOW_COST_MODE` | `off` (default) \| `auto` \| `flex` \| `batch` |
+| `AGY_FALLBACK_MODEL` | model id |
+| `AGY_BATCH_TURN_TIMEOUT_SEC` | seconds, default `1800` |
+| `AGY_BATCH_COALESCE_MS` | milliseconds, default `2000` |
+| `AGY_FLEX_MAX_RETRIES` | count, default `5` |
+| `AGY_SWARM_MODE` | `off` (default) \| `on_demand` \| `always` |
+| `AGY_SWARM_WORKER_MODEL` | model id |
+| `AGY_SWARM_MAX_WORKERS` | positive integer |
+| `AGY_SWARM_WORKSPACE` | `inherit` \| `share` \| `branch` |
+| `AGY_COMMAND` | path to agy, for calls that have no agent config (model list, settings form, quota widget) |
+
+`~/.agy-paperclip/config.json` takes the same settings in camelCase and is re-read on
+every use, so edits apply without a restart. It also takes `mcpPassthrough` and
+`apiPricing`, which have no environment variable:
+
+```json
+{
+  "fallbackToGeminiApiKey": true,
+  "lowCostMode": "auto",
+  "swarmMode": "on_demand",
+  "mcpPassthrough": true
+}
+```
+
+If the file is not valid JSON it is ignored, and **Test environment** shows a warning.
 
 ## The one thing worth knowing
 
@@ -158,7 +275,14 @@ at a directory that does not exist in the target.
 - **Model detection:** Paperclip can pre-fill the model from agy's own settings
   (`~/.gemini/antigravity-cli/settings.json`, override with `AGY_SETTINGS_PATH`).
 - **Sign-in check:** **Test environment** runs `agy login --status` and reports a
-  signed-out CLI directly, before trying to list models.
+  signed-out CLI directly, before trying to list models. It also checks
+  `GEMINI_API_KEY` against the Gemini API when the key backend or fallback is on.
+- **Run summary:** the summary Paperclip posts as the agent's reply (when the agent did
+  not comment itself) is the whole agy response, not just its first line.
+- **Quota widget:** Paperclip's quota display shows the Google account's windows from
+  `agy usage`, each percentage paired with the reset time of the same limit.
+- **Live transcript:** `ui-parser.cjs` renders agy's stream-json in Paperclip's run view
+  (tool calls paired with their results), using Paperclip's UI parser contract 1.0.
 - **Failure classification:** auth, quota and transient-network failures get distinct
   error codes (`agy_auth_required`, `agy_quota_exhausted`, `agy_network_unavailable`) so
   Paperclip can retry or escalate appropriately instead of treating every failure alike.
@@ -196,6 +320,24 @@ On Paperclip hosts that pass a cancellation signal, stopping a run sends agy `SI
 (process group) and `SIGKILL` after `graceSec`; on Windows it uses `taskkill /T`, then
 `/T /F`. Stopping agy closes its requests to the low-cost proxy, which cancels any
 in-flight Batch job. The run returns `errorCode: "cancelled"` and is not retried.
+
+## Swarm
+
+agy has a native `/swarm` mode: one coordinator conversation that spawns worker agents
+on a shared board. The adapter can start it for you:
+
+- `swarmMode: "on_demand"` starts a swarm only when the wake message or task context
+  starts a line with `/swarm` (or sets `swarm: true`). Mentions of `/swarm` in the
+  agent's instructions file never trigger it.
+- `swarmMode: "always"` starts every new conversation as a swarm coordinator.
+
+When a swarm starts, the adapter puts `/swarm` at the very start of the prompt, lifts
+`--disable-slash-commands` for that turn so agy expands it, and adds a short note for
+the coordinator: there is no `/swarm board` UI in a headless run, workers should report
+back to `@coordinator`, isolated worker changes must be merged before the swarm is
+killed, plus the worker model, worker cap and workspace mode you configured. The session
+remembers that it is a swarm, so later heartbeats resume the coordinator without sending
+`/swarm` again.
 
 ## Cost safety and state files
 
@@ -261,19 +403,21 @@ otherwise a 15-minute cooldown is used.
 
 - Probes (`agy --version`, `--help`, `models`, `usage`) run `agy` directly and, if it is
   a `.cmd`/`.bat` shim or cannot be started directly, retry through `cmd.exe` with
-  proper escaping. A failed probe now shows up as a warning in **Test environment**
+  proper escaping. A failed probe shows up as a warning in **Test environment**
   instead of silently falling back to built-in defaults.
 - On a local Windows host the prompt's Paperclip API recipe uses PowerShell
   (`Invoke-RestMethod`) instead of bash/curl.
-- The repo is normalized to LF via `.gitattributes`. After pulling this change once, run
-  `git add --renormalize .` so existing CRLF working copies stop showing as modified.
+- The repo is normalized to LF via `.gitattributes`. If a checkout made before that
+  change shows every file as modified, run `git add --renormalize .` once.
 
 ## Development
 
 ```bash
 npm install
 npm run build
-npm test                       # 49 unit tests over captured agy fixtures
+npm run typecheck
+npm test                       # 146 unit tests over captured agy fixtures, no agy needed
+npm run verify                 # build + test
 
 node scripts/verify-loader.mjs "$PWD"   # replays Paperclip's plugin-loader, hits live agy
 node scripts/verify-e2e.mjs             # real agy runs: workspace binding + resume + stale session
@@ -309,17 +453,20 @@ protocol reference.
 
 ## Status
 
-Verified end to end against agy 1.1.28 and Paperclip 2026.831.1 on macOS (arm64):
-loader validation, live model discovery, environment probe, workspace binding, session
-resume, stale-session rejection, and skill delivery — both through an explicit
-`syncSkills()` call and through `execute()` alone, and for a real Paperclip company skill
-created through the control-plane API — each proved by the model returning a token that
-exists only inside the synced skill — all pass.
-
-CI (GitHub Actions) builds and runs the unit test suite on Node 24 for `ubuntu-latest`
-and `macos-latest` on every push and pull request, so the build and unit-test path is
-verified on Linux as well as macOS. Windows is untested, and the end-to-end checks above
-(which require a real, signed-in `agy` install) have only been run on macOS.
+- **Daily use:** runs on Paperclip on a Windows host. After the 0.3.0 changes,
+  **Test environment** passed there and a live run handed Paperclip's MCP servers to
+  agy (December 2026).
+- **agy 1.5.x:** MCP passthrough and per-run usage on resumed conversations were
+  checked against agy 1.5.30.
+- **End-to-end scripts:** the `scripts/verify-*.mjs` checks (loader validation, live
+  model discovery, workspace binding, session resume, stale-session rejection, skill
+  delivery through `syncSkills()`, through `execute()` alone and for a real Paperclip
+  company skill) were last run against agy 1.1.28 and Paperclip 2026.831.1 on macOS
+  (arm64), and all passed. They have not been re-run on agy 1.5.x or on Windows.
+- **CI:** GitHub Actions typechecks, builds and runs the unit tests on Node 24 for
+  Ubuntu, macOS and Windows on every push and pull request, checks the package contents
+  with an `npm publish --dry-run`, and runs a second job against the latest
+  `@paperclipai/adapter-utils` so a Paperclip SDK change shows up early.
 
 ## License
 

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- README brought up to date with 0.3.0 and the unreleased fixes: every agent setting,
+  global defaults (environment variables and `config.json`), Swarm, the npm name
+  clash, updating, current requirements, test count and verification status.
+
 ### Fixed
 
 - A short rate limit (429 / `RESOURCE_EXHAUSTED`) is no longer treated as the account
