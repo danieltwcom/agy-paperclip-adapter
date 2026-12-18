@@ -152,6 +152,67 @@ export function resolveRunUsage(input: {
   return { usage: stepUsage, conversationUsage: next, basis: "steps" };
 }
 
+export interface ConversationCounters {
+  numTurns?: number;
+  durationSeconds?: number;
+}
+
+export interface ResolvedRunCounters {
+  /** This invocation's turns, when known. */
+  numTurns: number | null;
+  /** This invocation's duration in seconds. */
+  durationSeconds: number | null;
+  /** agy's running totals for the conversation after this run, to store for the next one. */
+  conversationTotals: ConversationCounters | null;
+}
+
+function readCounters(raw: unknown): ConversationCounters | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const rec = raw as Record<string, unknown>;
+  const num = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  const out: ConversationCounters = {};
+  const turns = num(rec.numTurns);
+  const duration = num(rec.durationSeconds);
+  if (turns !== undefined) out.numTurns = turns;
+  if (duration !== undefined) out.durationSeconds = duration;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Per-run `num_turns` and `duration_seconds`.
+ *
+ * Like usage, agy's result event reports these as running totals for the whole
+ * conversation on a resumed run. The per-run figure is the result minus the
+ * totals stored after the previous run. Without a usable baseline the duration
+ * falls back to this invocation's wall time and the turn count is left unknown.
+ */
+export function resolveRunCounters(input: {
+  resumed: boolean;
+  numTurns: number | null;
+  durationSeconds: number | null;
+  baseline: unknown;
+  wallSeconds: number;
+}): ResolvedRunCounters {
+  const totals: ConversationCounters = {};
+  if (input.numTurns !== null) totals.numTurns = input.numTurns;
+  if (input.durationSeconds !== null) totals.durationSeconds = input.durationSeconds;
+  const conversationTotals = Object.keys(totals).length > 0 ? totals : null;
+  if (!input.resumed) {
+    return { numTurns: input.numTurns, durationSeconds: input.durationSeconds, conversationTotals };
+  }
+  const baseline = readCounters(input.baseline);
+  const diff = (now: number | null, before: number | undefined): number | null =>
+    now !== null && before !== undefined && now - before >= 0 ? now - before : null;
+  const durationDiff = diff(input.durationSeconds, baseline?.durationSeconds);
+  return {
+    numTurns: diff(input.numTurns, baseline?.numTurns),
+    durationSeconds:
+      durationDiff !== null ? Math.round(durationDiff * 100) / 100 : Math.round(input.wallSeconds * 100) / 100,
+    conversationTotals,
+  };
+}
+
 export function applyWakeEnv(env: Record<string, string>, context: Record<string, unknown>): void {
   const readTrimmed = (...keys: string[]): string | null => {
     for (const key of keys) {
@@ -198,6 +259,18 @@ export interface PreviousAttemptSummary {
   usage?: UsageSummary;
 }
 
+/** Characters of stdout / stderr kept in resultJson when agy emitted no result event. */
+export const RESULT_JSON_OUTPUT_TAIL_CHARS = 16 * 1024;
+
+function tailForResultJson(text: string): { text: string; omitted: number } {
+  if (text.length <= RESULT_JSON_OUTPUT_TAIL_CHARS) return { text, omitted: 0 };
+  let start = text.length - RESULT_JSON_OUTPUT_TAIL_CHARS;
+  // Start on a line boundary when one is close, so the tail stays readable.
+  const nextNewline = text.indexOf("\n", start);
+  if (nextNewline !== -1 && nextNewline - start < 1024) start = nextNewline + 1;
+  return { text: text.slice(start), omitted: start };
+}
+
 export function buildResultJson(
   parsed: AgyParsedStream,
   stdout: string,
@@ -218,10 +291,16 @@ export function buildResultJson(
       ...previous,
     };
   }
+  // The run log already holds the full output; keep only the tail here so a
+  // run without a result event does not store hundreds of KB in the database.
+  const stdoutTail = tailForResultJson(stdout);
+  const stderrTail = tailForResultJson(stderr);
   return {
     conversationContinuation: "continue_conversation_v1",
-    stdout,
-    stderr,
+    stdout: stdoutTail.text,
+    stderr: stderrTail.text,
+    ...(stdoutTail.omitted > 0 ? { stdout_omitted_chars: stdoutTail.omitted } : {}),
+    ...(stderrTail.omitted > 0 ? { stderr_omitted_chars: stderrTail.omitted } : {}),
     ...(parsed.swarm ? { swarm: parsed.swarm } : {}),
     ...(parsed.malformedLines > 0 ? { malformed_stream_lines: parsed.malformedLines } : {}),
     ...previous,

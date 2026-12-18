@@ -16,7 +16,7 @@ Don't use when:
 Core fields:
 - command (string, optional): defaults to "agy" (or \`AGY_COMMAND\` on the host)
 - modelProvider (string, optional): primary authentication method — "" (inherit global default, built-in "account"), "account" (local Google account login), or "gemini" (Google AI Studio GEMINI_API_KEY)
-- fallbackToGeminiApiKey (string, optional): "" (inherit global default, built-in Disabled), "enabled" (fall back to GEMINI_API_KEY when Google account quota is exhausted), or "disabled"
+- quotaFallback (string, optional): "" (inherit global default, built-in Disabled), "enabled" (fall back to GEMINI_API_KEY when Google account quota is exhausted), or "disabled". Replaces fallbackToGeminiApiKey, which is still read when quotaFallback is unset (Paperclip redacts config keys ending in "ApiKey")
 - lowCostMode (string, optional): independent of auth method — "" (inherit global default, built-in Off), "off" (Standard), "auto" (50% off: Flex streaming -> Batch API on 503), "flex" (50% off synchronous streaming), or "batch" (50% off async Batch API with cross-agent coalescing). Strictly stays at 50% off and never escalates to Standard pricing.
 - model (string, optional): live-synced agy model id across available backends. Defaults to "auto".
 - fallbackModel (string, optional): explicit model id override when executing on Gemini API key (billed to the key). Leave blank to auto-resolve account-only models against the live Gemini API catalog, keeping the requested effort tier when it is available.
@@ -62,7 +62,7 @@ Global configuration (shared across all agents without per-agent edits):
   - \`AGY_SWARM_WORKSPACE=inherit|share|branch\`
   - \`AGY_COMMAND=<path-to-agy>\` (used where Paperclip calls the adapter without an agent config: model list, settings form, quota widget)
 - Or hot-reloaded file \`~/.agy-paperclip/config.json\` (no Paperclip restart required):
-  \`{ "fallbackToGeminiApiKey": true, "lowCostMode": "auto" }\`
+  \`{ "quotaFallback": true, "lowCostMode": "auto" }\`
   The file also accepts \`mcpPassthrough\` (boolean) and \`apiPricing\` (rate card), which have no environment variable.
 - Precedence: Per-agent UI setting > Environment variable > \`~/.agy-paperclip/config.json\` > built-in default.
 - Every agent's Paperclip UI dropdown dynamically displays the current effective global default inside its "Use global default (Currently: ...)" label.

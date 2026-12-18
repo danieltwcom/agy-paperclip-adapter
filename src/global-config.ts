@@ -184,10 +184,12 @@ export function readGlobalConfigFileDiagnostics(configPath?: string): {
     const out: AgyGlobalConfigFile = {};
     const auth = normalizeAuthMode(rec.authMethod ?? rec.modelProvider);
     if (auth) out.authMethod = auth;
-    if (typeof rec.fallbackToGeminiApiKey === "boolean") {
-      out.fallbackToGeminiApiKey = rec.fallbackToGeminiApiKey;
-    } else if (typeof rec.fallbackToGeminiApiKey === "string") {
-      const b = parseBoolString(rec.fallbackToGeminiApiKey);
+    // `quotaFallback` is the new name; `fallbackToGeminiApiKey` is still read.
+    const rawFallback = rec.quotaFallback ?? rec.fallbackToGeminiApiKey;
+    if (typeof rawFallback === "boolean") {
+      out.fallbackToGeminiApiKey = rawFallback;
+    } else if (typeof rawFallback === "string") {
+      const b = parseBoolString(rawFallback);
       if (b !== null) out.fallbackToGeminiApiKey = b;
     }
     const lowCost = normalizeLowCostMode(rec.lowCostMode ?? rec.apiTier);

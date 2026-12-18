@@ -80,7 +80,9 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         group: "Runtime",
       },
       {
-        key: "fallbackToGeminiApiKey",
+        // Not "fallbackToGeminiApiKey": Paperclip redacts config keys ending in
+        // "ApiKey" in its revision history. The old key is still read.
+        key: "quotaFallback",
         label: "Fallback to Gemini API key on quota exhaustion",
         type: "select",
         options: [
@@ -95,7 +97,7 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         hint:
           "Default is Disabled. Opt in per-agent here, or enable globally for all agents by setting " +
           "AGY_FALLBACK_TO_GEMINI_API_KEY=true in ~/.paperclip/instances/default/.env (or host env) " +
-          "or {\"fallbackToGeminiApiKey\": true} in ~/.agy-paperclip/config.json (hot-reloaded without restarting Paperclip).",
+          "or {\"quotaFallback\": true} in ~/.agy-paperclip/config.json (hot-reloaded without restarting Paperclip).",
         group: "Runtime",
       },
       {

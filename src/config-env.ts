@@ -71,6 +71,16 @@ export function resolveAgyModelProvider(config: Record<string, unknown>): AgyMod
  * selections override global env / `~/.agy-paperclip/config.json`, while unset
  * fields stay in sync with the global defaults.
  */
+/** Read a per-agent fallback toggle: true / false, or null to inherit the global default. */
+function parseFallbackToggle(raw: unknown): boolean | null {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "enabled" || lower === "true" || lower === "yes" || lower === "1") return true;
+  if (lower === "disabled" || lower === "false" || lower === "no" || lower === "0") return false;
+  return null;
+}
+
 export function resolveEffectiveAgentPreferences(
   config: Record<string, unknown>,
   opts?: {
@@ -85,21 +95,20 @@ export function resolveEffectiveAgentPreferences(
   const perAgentAuth = normalizeAuthMode(config.modelProvider ?? config.authMethod);
   const authMethod: AgyAuthMode = perAgentAuth ?? globalSettings.authMethod;
 
-  // Resolve fallbackToGeminiApiKey:
-  // explicit per-agent ("enabled"/"disabled"/boolean) > legacy modelProvider="account" with no explicit field > global default
+  // Resolve the per-agent quota fallback:
+  // quotaFallback > legacy fallbackToGeminiApiKey > legacy modelProvider="account" > global default.
+  // The field was renamed because Paperclip redacts config keys ending in
+  // "ApiKey": its config revisions stored "***REDACTED***" for the old name, and
+  // a rollback wrote that string back. An unrecognized value (including that
+  // marker) means "inherit", so the old name still works where it is readable.
   let fallbackToGeminiApiKey = globalSettings.fallbackToGeminiApiKey;
-  const rawFallback = config.fallbackToGeminiApiKey;
-  if (typeof rawFallback === "boolean") {
-    fallbackToGeminiApiKey = rawFallback;
-  } else if (typeof rawFallback === "string") {
-    const lower = rawFallback.trim().toLowerCase();
-    if (lower === "enabled" || lower === "true" || lower === "yes" || lower === "1") {
-      fallbackToGeminiApiKey = true;
-    } else if (lower === "disabled" || lower === "false" || lower === "no" || lower === "0") {
-      fallbackToGeminiApiKey = false;
-    }
+  const explicitFallback =
+    parseFallbackToggle(config.quotaFallback) ?? parseFallbackToggle(config.fallbackToGeminiApiKey);
+  if (explicitFallback !== null) {
+    fallbackToGeminiApiKey = explicitFallback;
   } else if (
-    rawFallback === undefined &&
+    config.quotaFallback === undefined &&
+    config.fallbackToGeminiApiKey === undefined &&
     typeof config.modelProvider === "string" &&
     config.modelProvider.trim().toLowerCase() === "account"
   ) {

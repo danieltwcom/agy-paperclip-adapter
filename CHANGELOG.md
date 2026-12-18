@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The per-agent setting `fallbackToGeminiApiKey` is now `quotaFallback`. Paperclip
+  redacts config keys ending in `ApiKey`, so its revision history stored
+  `***REDACTED***` for the old name and a rollback wrote that string back, silently
+  dropping the agent to the global default. The old name is still read when
+  `quotaFallback` is unset, and `~/.agy-paperclip/config.json` accepts either name.
+- `@paperclipai/adapter-utils` is now a peer dependency (`>=2026.1207.0`). A checkout
+  builds against 2026.1214.0, so it no longer loads an older copy than Paperclip runs.
+- The per-run skill-sync receipt is one line (`name@version` for each installed skill)
+  instead of one line per skill, which made up most of the adapter's log output.
+- Live usage checkpoints read each output line once instead of re-parsing the whole
+  output every 10 seconds, so their cost no longer grows with the square of the run's
+  length. The end-of-run checks share one pass over agy's diagnostics.
+- A run with no result event keeps only the last 16 KB of stdout and stderr in
+  `resultJson` (with `stdout_omitted_chars` / `stderr_omitted_chars`); the run log
+  still has everything.
+
 - README brought up to date with 0.3.0 and the unreleased fixes: every agent setting,
   global defaults (environment variables and `config.json`), Swarm, the npm name
   clash, updating, current requirements, test count and verification status.
@@ -16,6 +32,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for a Gemini API key, with plan requirements and how effort tiers map to model ids.
 
 ### Fixed
+
+- `resultJson.num_turns` and `duration_seconds` on a resumed conversation are this
+  run's own figures, not the conversation's running totals (which stay under
+  `conversation_totals`). The totals are stored in the session as `conversationTotals`.
+- "Your AI credits balance is too low" is classified as quota exhaustion even when the
+  message also looks like an auth error.
+- agy's own print timeout is reported as `agy_print_timeout` instead of
+  `agy_network_unavailable`.
+- Building the reply text from many response steps is linear again: it was quadratic,
+  because each step re-checked the end of the growing string.
+- Usage rows recorded for resumed runs before the per-run usage fix (Dec 14) still hold
+  the whole conversation's tokens. The adapter cannot change old rows; expect a drop in
+  recorded usage at that date.
 
 - A short rate limit (429 / `RESOURCE_EXHAUSTED`) is no longer treated as the account
   quota running out when a live `agy usage` reading shows quota left. Before, it put
