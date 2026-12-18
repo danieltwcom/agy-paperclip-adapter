@@ -107,7 +107,7 @@ what it currently is.
 | `lowCostMode` | `off` *(global)* | `off` \| `auto` \| `flex` \| `batch`. Only affects key-billed runs; a no-op on the Google account |
 | `model` | `auto` | `auto` lets agy choose; otherwise any id from `agy models` (the form lists them live) |
 | `fallbackModel` | *(unset, global)* | Model used when running on the API key. Blank = keep Gemini models as-is and map account-only models automatically |
-| `effort` | *(unset)* | `agy --effort`. Options are read live from `agy --help` (e.g. `low` … `max`). Dropped automatically when `model` already encodes an effort tier (e.g. `gemini-4-neon-high`), because agy rejects `--model` + `--effort` together |
+| `effort` | *(unset)* | `agy --effort`. Options are read live from `agy --help` (agy 1.6.0: `none`, `low`, `medium`, `high`, `xhigh`, `max`). Dropped automatically when `model` already encodes an effort tier (e.g. `gemini-4-neon-high`) or is an Orchestrator, because agy rejects `--model` + `--effort` together. See [Supported models](#supported-models) |
 | `mode` | *(unset)* | `agy --mode`, options read live from `agy --help` (e.g. `accept-edits`, `auto`, `plan`) |
 | `cwd` | *(unset)* | Fallback working directory when no workspace is attached. Created if missing |
 | `agyAgent` | *(unset)* | Named agy agent → `agy --agent` |
@@ -154,11 +154,45 @@ what it currently is.
 
 Number fields accept strings such as `"30"`.
 
-The model list is discovered live from `agy models` rather than hardcoded, so new models appear without an adapter
-release. On older Paperclip hosts that still read model profiles, the adapter also
-offers a "cheap" profile (`gemini-4-hydrogen-low`); Paperclip 2026.12 and newer no
-longer use profiles. Paperclip can also pre-fill a new agent's model from the one
-selected in agy's own settings.
+### Supported models
+
+The adapter supports whatever your `agy` install lists. The model dropdown is read live
+from `agy models` rather than hardcoded, so new models appear without an adapter
+release, and you can always run `agy models` yourself to see the exact ids.
+
+What agy offers depends on how it is signed in and on your Antigravity plan. This is
+what agy 1.6.0 listed on a Google AI Pro/Ultra account and on a Gemini API key in
+December 2026:
+
+| Model | Ids | Google account | Gemini API key |
+|---|---|---|---|
+| Gemini 4 Neon | `gemini-4-neon-low` / `-medium` / `-high` / `-xhigh` | yes | yes |
+| Gemini 4 Carbon | `gemini-4-carbon-low` / `-medium` / `-high` | yes | yes |
+| Gemini 4 Hydrogen | `gemini-4-hydrogen-low` / `-medium` / `-high` / `-xhigh` | yes | yes |
+| Orchestrator (Neon) | `gemini-pro-orchestrator-neon` | yes | no |
+| Orchestrator (Carbon) | `gemini-pro-orchestrator` | yes | no |
+| Claude Opus 5.5 | `claude-opus-5-5-low` / `-medium` / `-high` | yes | no |
+| Claude Sonnet 5.5 | `claude-sonnet-5-5-low` / `-medium` / `-high` | yes | no |
+| Gemini 4 Argon | `gemini-4-argon-low` / `-medium` / `-high` | Enterprise only | yes |
+| Gemini 3.8 / 3.7 / 3.6 Flash | `gemini-3.8-flash-low` / `-medium` / `-high` (same for 3.7, 3.6) | Enterprise only | yes |
+| Gemini 3.1 Pro | `gemini-3.1-pro-low` / `-high` | Enterprise only | yes |
+
+- **Plans:** per [Antigravity's model docs](https://antigravity.google/docs/models),
+  Free and Plus accounts get Gemini 4 Hydrogen only; Neon, Carbon, Orchestrator and the
+  Claude models need Pro or Ultra (Claude needs a paid, non-trial Pro).
+- **Effort is part of the id.** Every listed id already ends in its effort tier, so the
+  adapter drops the separate `effort` setting for them, and for both Orchestrator ids,
+  which take no effort at all. `effort` only applies to `auto` and to ids without a tier
+  suffix.
+- **`auto`** (the default) passes no `--model` and lets agy pick.
+- **Paid fallback:** account-only models (Orchestrator, Claude) do not exist on the API
+  key, so on fallback they map to the newest matching Gemini API family at the same
+  effort tier, unless you set `fallbackModel`.
+
+On older Paperclip hosts that still read model profiles, the adapter also offers a
+"cheap" profile (`gemini-4-hydrogen-low`); Paperclip 2026.12 and newer no longer use
+profiles. Paperclip can also pre-fill a new agent's model from the one selected in agy's
+own settings.
 
 ### Global defaults
 

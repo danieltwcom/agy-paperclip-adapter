@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README brought up to date with 0.3.0 and the unreleased fixes: every agent setting,
   global defaults (environment variables and `config.json`), Swarm, the npm name
   clash, updating, current requirements, test count and verification status.
+- README lists the supported models, as reported by agy 1.6.0 for a Google account and
+  for a Gemini API key, with plan requirements and how effort tiers map to model ids.
 
 ### Fixed
 
