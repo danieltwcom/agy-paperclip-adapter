@@ -62,7 +62,7 @@ Global configuration (shared across all agents without per-agent edits):
   - \`AGY_SWARM_WORKSPACE=inherit|share|branch\`
   - \`AGY_COMMAND=<path-to-agy>\` (used where Paperclip calls the adapter without an agent config: model list, settings form, quota widget)
 - Or hot-reloaded file \`~/.agy-paperclip/config.json\` (no Paperclip restart required):
-  \`{ "fallbackToGeminiApiKey": true, "lowCostMode": "auto" }\`
+  \`{ "quotaFallback": true, "lowCostMode": "auto" }\`
   The file also accepts \`mcpPassthrough\` (boolean) and \`apiPricing\` (rate card), which have no environment variable.
 - Precedence: Per-agent UI setting > Environment variable > \`~/.agy-paperclip/config.json\` > built-in default.
 - Every agent's Paperclip UI dropdown dynamically displays the current effective global default inside its "Use global default (Currently: ...)" label.
