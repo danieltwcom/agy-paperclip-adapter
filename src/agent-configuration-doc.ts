@@ -46,6 +46,7 @@ Operational fields:
 - flexMaxRetries (number, optional): Flex retries on 503 shedding (global default 5)
 - timeoutSec (number, optional): run timeout in seconds (default 3600)
 - graceSec (number, optional): SIGTERM grace period in seconds (default 15)
+- repeatFailureLimit (number, optional): after this many consecutive runs fail the same way with the same config, later runs are refused without starting agy until a backoff passes (5 minutes, doubling, at most 6 hours); 0 turns it off (default 3, or AGY_REPEAT_FAILURE_LIMIT on the host)
 
 Global configuration (shared across all agents without per-agent edits):
 - Environment variables (in \`~/.paperclip/instances/default/.env\` or host environment):

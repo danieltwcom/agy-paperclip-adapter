@@ -151,6 +151,7 @@ what it currently is.
 | `flexMaxRetries` | `5` *(global)* | Retries with backoff when the Flex tier sheds a request (HTTP 503) |
 | `timeoutSec` | `3600` | Paperclip run timeout. `agy --print-timeout` is derived from it |
 | `graceSec` | `15` | SIGTERM grace period |
+| `repeatFailureLimit` | `3` | After this many runs in a row fail the same way with the same config, later runs are refused without starting agy for 5 minutes, doubling up to 6 hours. `0` turns it off. Host default: `AGY_REPEAT_FAILURE_LIMIT`. See [Repeated failures](#repeated-failures) |
 | `apiPricing` | *(unset)* | Not in the form; set it in the agent's JSON config or globally. See [Cost estimates](#cost-safety-and-state-files) |
 
 Number fields accept strings such as `"30"`.
@@ -366,6 +367,28 @@ written into your repository or into agy's global `~/.gemini/config/mcp_config.j
 - Turn it off per agent with **Pass Paperclip MCP servers to agy**, or for every agent
   with `"mcpPassthrough": false` in `~/.agy-paperclip/config.json`.
 - Remote execution targets are skipped: the file would be written on the wrong machine.
+- **One bad server does not fail the run.** agy refuses to start when one MCP tool's
+  schema is invalid. When agy's own error names a server from this run's config, the
+  adapter drops that server and retries the run once, logs which server it dropped
+  (and sends `agy.mcp.server_dropped`), and records the failed attempt under
+  `resultJson.previous_attempts` with reason `mcp_server_rejected`.
+
+## Repeated failures
+
+Some failures repeat on every wake until someone changes something: a missing key, a
+named agy agent that does not exist, a command agy cannot start. After
+`repeatFailureLimit` (default 3) runs in a row fail with the same error and the same
+agent config, later runs fail at once with `agy_repeated_failure` and a
+`retryNotBefore`, without starting agy. The wait is 5 minutes, doubling after each
+further identical failure, up to 6 hours. When it passes, one run is let through, and a
+success clears the streak.
+
+- Changing the agent's config (including its secrets) clears it, because the streak is
+  tied to a hash of the config. Deleting `~/.agy-paperclip/failure-streaks.json` clears
+  every agent.
+- Quota, rate-limit, network, print-timeout and timeout failures never count, because
+  they have their own retry timing, and neither does a cancel.
+- The stored conversation is kept, so the first run after the fix resumes it.
 
 ## Cancellation
 
@@ -438,6 +461,7 @@ State files, all safe to delete while Paperclip is stopped:
 |---|---|---|
 | `~/.agy-paperclip/quota-state.json` | Shared Google-account quota snapshot and cooldowns. Delete it to clear a cooldown immediately | `AGY_QUOTA_STATE_PATH` |
 | `~/.agy-paperclip/batch-jobs.json` | Ledger of in-flight Batch API jobs (name, pid, key *hash*). Jobs whose process died are cancelled the next time a batch is sent with the same key | `AGY_BATCH_JOBS_PATH` |
+| `~/.agy-paperclip/failure-streaks.json` | Per-agent count of identical failures in a row (error signature and a config *hash*, no secrets). Delete it to let every agent run again at once | `AGY_FAILURE_STREAKS_PATH` |
 | `~/.agy-paperclip/config.json` | Global defaults (hot-reloaded). Invalid JSON is reported by **Test environment** | `AGY_GLOBAL_CONFIG_PATH` |
 | `~/.agy-paperclip/mcp-runs/<run id>/` | Run-scoped MCP config with bearer tokens. Removed when the run ends | `AGY_PAPERCLIP_STATE_DIR` |
 
@@ -473,7 +497,7 @@ otherwise a 15-minute cooldown is used.
 npm install
 npm run build
 npm run typecheck
-npm test                       # 170 unit tests over captured agy fixtures, no agy needed
+npm test                       # 179 unit tests over captured agy fixtures, no agy needed
 npm run verify                 # build + test
 
 node scripts/verify-loader.mjs "$PWD"   # replays Paperclip's plugin-loader, hits live agy
