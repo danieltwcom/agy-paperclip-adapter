@@ -89,8 +89,33 @@ export interface RunMcpConfigLease {
   /** Directory to pass with `--add-dir`. */
   addDir: string;
   filePath: string;
+  /** Servers currently in the file (shrinks after `dropServers`). */
   serverNames: string[];
+  /** Rewrite the file without these servers, e.g. after agy rejected one. */
+  dropServers: (names: string[]) => Promise<void>;
   cleanup: () => Promise<void>;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Servers that agy's own diagnostics blame for a failed run: a line that names
+ * the server and also talks about MCP, a tool or a schema and reads as an
+ * error. agy refuses to start a run when one MCP tool's schema is invalid, so
+ * one bad connector would otherwise fail every run of the agent.
+ */
+export function findRejectedMcpServers(serverNames: string[], diagnosticText: string): string[] {
+  const lines = diagnosticText
+    .split(/\r?\n/)
+    .filter((line) => /\bmcp\b|\bschema\b|\btools?\b/i.test(line))
+    .filter((line) => /error|invalid|reject|fail|unsupported|not\s+allowed|cannot|could\s+not/i.test(line));
+  if (lines.length === 0) return [];
+  return serverNames.filter((name) => {
+    const re = new RegExp(`(^|[^A-Za-z0-9_-])${escapeRegExp(name)}([^A-Za-z0-9_-]|$)`, "i");
+    return lines.some((line) => re.test(line));
+  });
 }
 
 async function sweepStaleRunDirs(root: string, now: number): Promise<void> {
@@ -136,12 +161,18 @@ export async function prepareRunMcpConfig(input: {
   await fs.writeFile(filePath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
   // writeFile keeps an existing file's mode, so tighten it explicitly.
   await fs.chmod(filePath, 0o600).catch(() => undefined);
-  return {
+  const lease: RunMcpConfigLease = {
     addDir: runDir,
     filePath,
     serverNames: Object.keys(config.mcpServers),
+    dropServers: async (names: string[]) => {
+      for (const name of names) delete config.mcpServers[name];
+      await fs.writeFile(filePath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+      lease.serverNames = Object.keys(config.mcpServers);
+    },
     cleanup: async () => {
       await fs.rm(runDir, { recursive: true, force: true }).catch(() => undefined);
     },
   };
+  return lease;
 }

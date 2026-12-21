@@ -362,6 +362,15 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         default: 15,
         group: "Advanced",
       },
+      {
+        key: "repeatFailureLimit",
+        label: "Pause after repeated identical failures",
+        type: "number",
+        hint:
+          "After this many runs in a row fail the same way with the same config, new runs do not start agy " +
+          "for a while (5 minutes, doubling, up to 6 hours). 0 turns it off. Default 3 (AGY_REPEAT_FAILURE_LIMIT).",
+        group: "Advanced",
+      },
     ],
   };
 }

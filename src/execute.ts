@@ -63,16 +63,31 @@ import {
   detectAgyAuthRequired,
   detectAgyQuotaExhausted,
   createAgyUsageTracker,
+  extractAgyDiagnosticText,
   isAgyPrintTimeout,
   isAgySessionUnrecoverableError,
   isAgyTransientNetworkError,
   parseAgyJsonl,
   type AgyParsedStream,
 } from "./parse.js";
+import {
+  checkRepeatFailureBreaker,
+  hashAgentConfig,
+  recordRepeatFailureOutcome,
+  REPEAT_FAILURE_ERROR_CODE,
+  repeatFailureBackoffMs,
+  resolveRepeatFailureLimit,
+  type FailureStreak,
+} from "./breaker.js";
 import { createRunCanceller } from "./cancel.js";
 import { estimateApiCost, parseApiPricingTable } from "./cost.js";
 import { readGlobalConfigFile } from "./global-config.js";
-import { prepareRunMcpConfig, readRuntimeMcpServers, type RunMcpConfigLease } from "./mcp.js";
+import {
+  findRejectedMcpServers,
+  prepareRunMcpConfig,
+  readRuntimeMcpServers,
+  type RunMcpConfigLease,
+} from "./mcp.js";
 import { buildAgyPrompt } from "./prompt.js";
 import {
   addUsage,
@@ -107,15 +122,106 @@ interface RunLeases {
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  // ── Repeated-failure breaker ──────────────────────────────────────────────
+  const config = ctx.config ?? {};
+  const breakerLimit = resolveRepeatFailureLimit(config);
+  const configHash = hashAgentConfig(config);
+  if (breakerLimit > 0) {
+    const check = await checkRepeatFailureBreaker({
+      agentId: ctx.agent.id,
+      configHash,
+      limit: breakerLimit,
+    }).catch(() => null);
+    if (check?.open && check.streak) return refuseRepeatedFailure(ctx, check.streak, check.retryNotBefore!);
+  }
+
+  const record = async (result: AdapterExecutionResult): Promise<void> => {
+    if (breakerLimit <= 0) return;
+    const streak = await recordRepeatFailureOutcome({ agentId: ctx.agent.id, configHash, result }).catch(
+      () => null,
+    );
+    if (streak && streak.count >= breakerLimit) {
+      const until = new Date(streak.lastAt + repeatFailureBackoffMs(streak.count, breakerLimit)).toISOString();
+      await ctx.onLog(
+        "stdout",
+        `[paperclip] This failure has now repeated ${streak.count} times with the same agent config; ` +
+          `runs for this agent will not start agy until ${until}. Fix the cause or change the agent's config to retry sooner.\n`,
+      );
+    }
+  };
+
   // Run-scoped files (the MCP config holds bearer tokens) are removed however
   // the run ends, including when it throws.
   const leases: RunLeases = { mcp: null, dispose: [] };
+  let result: AdapterExecutionResult;
   try {
-    return await executeRun(ctx, leases);
+    result = await executeRun(ctx, leases);
+  } catch (err) {
+    await record({
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      errorMessage: err instanceof Error ? err.message : String(err),
+      errorCode: "agy_adapter_error",
+    });
+    throw err;
   } finally {
     for (const dispose of leases.dispose) dispose();
     await leases.mcp?.cleanup();
   }
+  await record(result);
+  return result;
+}
+
+/** The result for a run refused by the repeated-failure breaker. agy is not started. */
+async function refuseRepeatedFailure(
+  ctx: AdapterExecutionContext,
+  streak: FailureStreak,
+  retryNotBefore: string,
+): Promise<AdapterExecutionResult> {
+  const message =
+    `Not started: the last ${streak.count} runs failed the same way` +
+    (streak.errorSummary ? ` ("${streak.errorSummary}")` : "") +
+    `. The next attempt is allowed after ${retryNotBefore}. Fix the cause or change the agent's config to retry sooner ` +
+    "(deleting ~/.agy-paperclip/failure-streaks.json also clears it).";
+  await ctx.onLog("stdout", `[paperclip] ${message}\n`);
+  if (ctx.onEvent) {
+    await ctx
+      .onEvent({
+        eventType: "agy.repeated_failure",
+        stream: "system",
+        level: "error",
+        message,
+        payload: { count: streak.count, errorCode: streak.errorCode, retryNotBefore },
+      })
+      .catch(() => undefined);
+  }
+  // Keep the stored conversation so the run after the fix resumes it.
+  const storedParams = sessionCodec.deserialize(ctx.runtime.sessionParams ?? ctx.runtime.sessionId);
+  const storedId = storedParams ? asString(storedParams.conversationId, "") : "";
+  const model = asString(ctx.config?.model, DEFAULT_AGY_MODEL).trim() || DEFAULT_AGY_MODEL;
+  return {
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    errorMessage: message,
+    errorCode: REPEAT_FAILURE_ERROR_CODE,
+    retryNotBefore,
+    usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 },
+    usageBasis: "per_run",
+    sessionId: storedId || null,
+    sessionParams: storedParams,
+    sessionDisplayId: storedId || null,
+    provider: inferModelProvider(model),
+    biller: "google",
+    model,
+    resultJson: {
+      skipped: "repeated_failure",
+      repeated_failures: streak.count,
+      last_error_code: streak.errorCode,
+      retry_not_before: retryNotBefore,
+    },
+  };
 }
 
 async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Promise<AdapterExecutionResult> {
@@ -780,6 +886,8 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         proxyStats: statsSnapshot,
         swarmActivated: built.swarmActivated,
         instructionsHash: built.instructionsHash,
+        resumeConversationId,
+        built,
       };
     } finally {
       if (proxyLease) {
@@ -1054,6 +1162,36 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
 
   let quotaRetryNotBefore: string | null = null;
   let quotaRateLimited = false;
+
+  // One bad MCP server (for example a connector whose tool schema agy
+  // rejects) makes agy refuse the run. Drop the server(s) agy named and try
+  // once more, rather than failing every run of this agent on one connector.
+  if (
+    mcpLease &&
+    mcpLease.serverNames.length > 0 &&
+    !canceller.cancelled &&
+    !latest.proc.timedOut &&
+    isAttemptFailed(latest)
+  ) {
+    const rejected = findRejectedMcpServers(
+      mcpLease.serverNames,
+      `${extractAgyDiagnosticText(latest.proc.stdout)}\n${latest.proc.stderr ?? ""}\n${latest.parsed.errorMessage ?? ""}`,
+    );
+    if (rejected.length > 0) {
+      await mcpLease.dropServers(rejected);
+      const message = `agy rejected MCP server(s) ${rejected.join(", ")}; retrying this run without them.`;
+      await onLog("stdout", `[paperclip] ${message} Check that connector's tools in Paperclip.\n`);
+      await emitEvent("agy.mcp.server_dropped", "warn", message, { servers: rejected });
+      didRetry = true;
+      recordPrevious(latest, "mcp_server_rejected", latest.authMode);
+      latest = await runAttempt(
+        latest.resumeConversationId,
+        latest.authMode,
+        latest.model,
+        latest.resumeConversationId ? latest.built : await getFreshBuilt(),
+      );
+    }
+  }
 
   if (
     conversationId &&

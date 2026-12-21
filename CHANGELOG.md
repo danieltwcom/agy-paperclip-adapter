@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already writes a fresh MCP config, so the resumed conversation sees the new tools.
 - `skillListingEnvKeys: []`, so Paperclip 2026.1221+ can list skills without decrypting
   the agent's secrets. Older hosts ignore it.
+- A repeated-failure breaker. After `repeatFailureLimit` (default 3, host default
+  `AGY_REPEAT_FAILURE_LIMIT`, 0 turns it off) runs in a row fail with the same error
+  and the same agent config, later runs fail at once with `agy_repeated_failure` and a
+  `retryNotBefore` (5 minutes, doubling, up to 6 hours) without starting agy. Quota,
+  rate-limit, network and timeout failures never count. State is in
+  `~/.agy-paperclip/failure-streaks.json`.
+- When agy refuses a run because of one MCP server (for example a connector tool with an
+  invalid schema) and names it, the run is retried once without that server.
+- Tests run with a throwaway home directory (`test/setup-env.mjs`), so they no longer
+  write into the real `~/.agy-paperclip`.
 - With quota fallback off, a run on a quota bucket that is recorded as exhausted fails
   at once with `agy_quota_exhausted`, `errorFamily: "provider_quota"` and the recorded
   `retryNotBefore`, without starting agy. Only the cached record is read, so healthy

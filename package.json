@@ -39,7 +39,7 @@
     "build": "tsc",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
-    "test": "node --test \"test/**/*.test.js\"",
+    "test": "node --import ./test/setup-env.mjs --test \"test/**/*.test.js\"",
     "verify": "npm run build && npm run test"
   },
   "peerDependencies": {
