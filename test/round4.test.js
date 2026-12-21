@@ -158,7 +158,7 @@ const args = process.argv.slice(2);
 if (args.includes("--version") || args.includes("--help") || args.at(-1) === "models") process.exit(0);
 if (args.includes("usage")) process.exit(1);
 fs.appendFileSync(${JSON.stringify(runLog)}, "run\\n");
-process.stdout.write(JSON.stringify({ type: "result", subtype: "success", conversation_id: "conv-new", result: "done" }) + "\\n");
+process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id: "conv-new", status: "SUCCESS", response: "done", usage: { input_tokens: 10, output_tokens: 2 } } }) + "\\n");
 process.exit(0);
 `,
         );
@@ -212,7 +212,8 @@ test("execute() does not start agy when the account is recorded as exhausted and
 test("execute() still runs when the cached reading is healthy", async () => {
   const { result, runs } = await runWithCachedQuota({ table: HEALTHY_TABLE, config: {} });
   assert.equal(runs, 1);
-  assert.equal(result.errorCode, null);
+  assert.equal(result.errorMessage, null);
+  assert.equal(result.sessionParams?.conversationId, "conv-new");
 });
 
 test("execute() does not fail fast when the agent runs on a Gemini API key", async () => {
