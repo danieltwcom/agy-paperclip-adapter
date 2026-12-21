@@ -353,15 +353,15 @@ test("execute() keeps Gemini API key fallback disabled by default until opted in
     process.env.AGY_GLOBAL_CONFIG_PATH = path.join(tmpDir, "missing-config.json");
     clearMemoryQuotaCache();
 
-    const exhaustedSnapshot = summarizeQuotaWindows(
-      parseAgyUsageOutput("Gemini Models\tWeekly Limit Remaining\t0%\t2099-12-08T13:03:06Z\n"),
-      Date.now(),
-    );
-    await fs.writeFile(statePath, JSON.stringify(exhaustedSnapshot, null, 2), "utf8");
-
+    // No cached reading: the first run starts agy and hits the 429.
     const fakeAgy = await createFakeAgyCommand(
       tmpDir,
       `
+const args = process.argv.slice(2);
+if (args.includes("usage")) {
+  process.stdout.write("Gemini Models\\tWeekly Limit Remaining\\t0%\\t2099-12-08T13:03:06Z\\n");
+  process.exit(0);
+}
 process.stderr.write("Error: RESOURCE_EXHAUSTED 429\\n");
 process.exit(1);
 `,
@@ -386,6 +386,24 @@ process.exit(1);
       metas[0].commandArgs[metas[0].commandArgs.indexOf("--settings") + 1],
       AGY_ACCOUNT_SETTINGS_JSON,
     );
+    assert.ok(logs.join("").includes("AGY_FALLBACK_TO_GEMINI_API_KEY=true"));
+    assert.equal(result.retryNotBefore, "2099-12-08T13:03:06Z");
+
+    // The exhaustion is now recorded, so the next run does not start agy at all.
+    logs.length = 0;
+    const next = await execute({
+      runId: "run-disabled-2",
+      agent: { id: "agent-1", companyId: "co-1", name: "Agent" },
+      runtime: { sessionId: null, sessionParams: null },
+      config: { command: fakeAgy, model: "gemini-4-carbon-high", cwd: workspaceDir },
+      context: {},
+      onMeta: async (meta) => metas.push(meta),
+      onLog: async (_stream, chunk) => logs.push(chunk),
+    });
+    assert.equal(metas.length, 1, "no second agy run");
+    assert.equal(next.errorCode, "agy_quota_exhausted");
+    assert.equal(next.retryNotBefore, "2099-12-08T13:03:06Z");
+    assert.equal(next.billingType, "subscription");
     assert.ok(logs.join("").includes("AGY_FALLBACK_TO_GEMINI_API_KEY=true"));
   } finally {
     if (prevStateEnv === undefined) delete process.env.AGY_QUOTA_STATE_PATH;

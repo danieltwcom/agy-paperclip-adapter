@@ -12,7 +12,7 @@ import type {
   AdapterRuntimeCommandSpec,
   ServerAdapterModule,
 } from "@paperclipai/adapter-utils";
-import { asString } from "@paperclipai/adapter-utils/server-utils";
+import { asBoolean, asString } from "@paperclipai/adapter-utils/server-utils";
 
 import { agentConfigurationDoc } from "./agent-configuration-doc.js";
 import { getConfigSchema } from "./config-schema.js";
@@ -27,10 +27,16 @@ import {
   models,
   refreshAgyModels,
 } from "./models.js";
+import { readGlobalConfigFile } from "./global-config.js";
 import { getAgyQuotaWindows } from "./quota.js";
 import { sessionCodec, sessionManagement } from "./session.js";
 import { listSkills, syncSkills } from "./skills.js";
 import { testEnvironment } from "./test-environment.js";
+
+/** Whether a run passes Paperclip's MCP servers and tools to agy (the default). */
+export function mcpPassthroughEnabled(config: Record<string, unknown>): boolean {
+  return asBoolean(config.mcpPassthrough, readGlobalConfigFile().mcpPassthrough ?? true);
+}
 
 function getRuntimeCommandSpec(config: Record<string, unknown>): AdapterRuntimeCommandSpec {
   const command = asString(config.command, "").trim() || defaultAgyCommand();
@@ -89,8 +95,17 @@ export function createServerAdapter(): ServerAdapterModule {
     getRuntimeCommandSpec,
     agentConfigurationDoc,
     listSkills,
+    // listSkills reads no env keys, so Paperclip (2026.1221+) can list skills
+    // without decrypting the agent's secrets. Older hosts ignore this field.
+    skillListingEnvKeys: [],
     syncSkills,
     supportsLocalAgentJwt: true,
+    // Every run writes a fresh run-scoped MCP config, so a resumed agy
+    // conversation already sees the current tools. Without this, Paperclip
+    // drops the conversation and starts fresh whenever an agent is granted
+    // tool access (a wake with refreshTools). With passthrough off there is
+    // nothing to refresh, so keep Paperclip's fresh-session behaviour.
+    supportsToolRefreshOnResume: (config: Record<string, unknown>) => mcpPassthroughEnabled(config),
     // Paperclip's run-scoped control tools arrive as an MCP server in the
     // run's .agents/mcp_config.json (verified against agy 1.5.30: a headless
     // run loads that file from any --add-dir root and sends its headers).
@@ -204,6 +219,7 @@ export {
   extractResetTimestampFromText,
   getAgyQuotaWindows,
   MAX_SCRAPED_RESET_MS,
+  peekExhaustedQuotaBucket,
   isBucketStateFresh,
   parseAgyUsageOutput,
   probeAccountUsage,
