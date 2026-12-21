@@ -87,6 +87,9 @@ import {
 import {
   checkAccountQuotaBucket,
   classifyQuotaBucket,
+  DEFAULT_REACTIVE_COOLDOWN_MS,
+  formatQuotaBucketName,
+  peekExhaustedQuotaBucket,
   recordRuntimeQuotaExhaustion,
   resolveResetFromRunOutput,
 } from "./quota.js";
@@ -379,6 +382,65 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       "stdout",
       `[paperclip] Low-cost mode "${prefs.lowCostMode}" is configured (applies automatically whenever executing via Gemini API key; Google account subscription runs on plan quota).\n`,
     );
+  }
+
+  /** Why a quota-exhausted run cannot use the Gemini API key, as a log line. */
+  const fallbackUnavailableNote = (): string => {
+    if (!prefs.fallbackToGeminiApiKey) {
+      return (
+        "[paperclip] Google account quota exhausted and Gemini API key fallback is disabled. " +
+        'Opt in per-agent ("Fallback to Gemini API key on quota exhaustion") or globally via ' +
+        "AGY_FALLBACK_TO_GEMINI_API_KEY=true in ~/.paperclip/instances/default/.env or ~/.agy-paperclip/config.json.\n"
+      );
+    }
+    if (!hasGeminiApiKey) {
+      return "[paperclip] Google account quota exhausted and fallback is enabled, but GEMINI_API_KEY is not set in agent config/Secrets or host env.\n";
+    }
+    return "";
+  };
+
+  // ── Fail fast on a known-empty account ────────────────────────────────────
+  // With no fallback, a run started while the bucket is recorded as exhausted
+  // can only fail after agy's cold start. Only the cached record is read here
+  // (no `agy usage` probe), so this adds nothing to a healthy run.
+  if (initialAuthMode === "account" && !fallbackAllowed && !executionTargetIsRemote) {
+    const knownExhausted = await peekExhaustedQuotaBucket({ bucket: quotaBucket }).catch(() => null);
+    if (knownExhausted) {
+      const retryNotBefore =
+        knownExhausted.resetAt ?? new Date(knownExhausted.checkedAt + DEFAULT_REACTIVE_COOLDOWN_MS).toISOString();
+      const reason = knownExhausted.reason ?? `${formatQuotaBucketName(quotaBucket)} quota is exhausted`;
+      const message = `${reason}; not starting agy until ${retryNotBefore}.`;
+      await emitEvent("agy.quota.exhausted", "error", message, {
+        bucket: quotaBucket,
+        resetAt: retryNotBefore,
+        trigger: "cached",
+      });
+      await onLog("stdout", `[paperclip] ${message}\n`);
+      const note = fallbackUnavailableNote();
+      if (note) await onLog("stdout", note);
+      // Keep the stored conversation so the next run after the reset resumes it.
+      const storedParams = sessionCodec.deserialize(runtime.sessionParams ?? runtime.sessionId);
+      const storedId = storedParams ? asString(storedParams.conversationId, "") : "";
+      return {
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        errorMessage: message,
+        errorCode: "agy_quota_exhausted",
+        errorFamily: "provider_quota",
+        retryNotBefore,
+        usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 },
+        usageBasis: "per_run",
+        sessionId: storedId || null,
+        sessionParams: storedParams,
+        sessionDisplayId: storedId || null,
+        provider: inferModelProvider(configuredModel),
+        biller: "google",
+        model: configuredModel,
+        billingType: "subscription",
+        resultJson: { skipped: "quota_exhausted", bucket: quotaBucket, retry_not_before: retryNotBefore },
+      };
+    }
   }
 
   // ── Session resume decision ───────────────────────────────────────────────
@@ -1086,19 +1148,8 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         `Google account quota exhausted; Paperclip can retry after ${recorded.resetAt ?? "the reset"}.`,
         { bucket: quotaBucket, resetAt: recorded.resetAt },
       );
-      if (!prefs.fallbackToGeminiApiKey) {
-        await onLog(
-          "stdout",
-          "[paperclip] Google account quota exhausted and Gemini API key fallback is disabled. " +
-            'Opt in per-agent ("Fallback to Gemini API key on quota exhaustion") or globally via ' +
-            "AGY_FALLBACK_TO_GEMINI_API_KEY=true in ~/.paperclip/instances/default/.env or ~/.agy-paperclip/config.json.\n",
-        );
-      } else if (!hasGeminiApiKey) {
-        await onLog(
-          "stdout",
-          "[paperclip] Google account quota exhausted and fallback is enabled, but GEMINI_API_KEY is not set in agent config/Secrets or host env.\n",
-        );
-      }
+      const note = fallbackUnavailableNote();
+      if (note) await onLog("stdout", note);
     }
   }
 

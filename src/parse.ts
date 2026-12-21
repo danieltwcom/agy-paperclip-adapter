@@ -529,6 +529,8 @@ const QUOTA_PATTERNS: RegExp[] = [
   /\bexhausted\s+(?:your\s+)?(?:capacity|quota|limit)/i,
   /\bcredits?\s+balance\s+is\s+too\s+low/i,
   /\binsufficient\s+(?:ai\s+)?credits?\b/i,
+  // agy 1.6.1's recovery menu title ("Out of AI credits").
+  /\bout\s+of\s+(?:ai\s+)?credits\b/i,
   /\brate\s?limit(?:ed|s)?\b/i,
   /resource[_\s]exhausted/i,
   /too\s+many\s+requests/i,
@@ -540,6 +542,7 @@ const QUOTA_PATTERNS: RegExp[] = [
 const CREDIT_PATTERNS: RegExp[] = [
   /\bcredits?\s+balance\s+is\s+too\s+low/i,
   /\binsufficient\s+(?:ai\s+)?credits?\b/i,
+  /\bout\s+of\s+(?:ai\s+)?credits\b/i,
 ];
 
 // agy's own --print-timeout firing ("print timeout after 28m30s"). It is a

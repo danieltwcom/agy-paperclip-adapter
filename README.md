@@ -292,6 +292,16 @@ at a directory that does not exist in the target.
   via `--conversation`. A conversation is only resumed when its recorded `cwd` matches
   the current one, because an agy conversation is bound to the directory it was created
   in. A conversation that no longer exists triggers exactly one retry from scratch.
+- **Tool refresh on resume:** when Paperclip grants an agent new tool access it wakes
+  the agent with `refreshTools`. Each run writes a fresh MCP config, so a resumed agy
+  conversation already sees the current tools, and the adapter tells Paperclip so
+  (`supportsToolRefreshOnResume`). The conversation is kept instead of being restarted.
+  With MCP passthrough off there is nothing to refresh and Paperclip starts fresh.
+- **Context compaction:** agy compacts long conversations on its own, and its
+  changelog documents `AGY_CLI_AUTO_COMPACT_OVERRIDE` (a token count such as `400K`, or
+  a percentage such as `60%`) to compact earlier; it can be set in the agent's `env`.
+  That print mode honours it has not been checked yet. Paperclip's own rotation (200
+  runs, 2M raw input tokens or 72 hours) stays on as a backstop.
 - **Usage:** the adapter reports `usageBasis: "per_run"`. On a fresh conversation agy's
   result event totals the invocation and is used as is. On a resumed conversation agy's
   result event (usage, `num_turns`, `duration_seconds`) is a running total for the whole
@@ -325,7 +335,7 @@ at a directory that does not exist in the target.
   failures get distinct error codes (`agy_auth_required`, `agy_quota_exhausted`,
   `agy_rate_limited`, `agy_print_timeout`, `agy_network_unavailable`) so Paperclip can
   retry or escalate appropriately instead of treating every failure alike. A low AI
-  credit balance counts as quota, not auth.
+  credit balance (including agy 1.6.1's "Out of AI credits") counts as quota, not auth.
   Only agy's *own* diagnostics are inspected (stderr, non-JSON stdout lines, `error`
   events and the result event's error). Tool output and assistant text are ignored, so
   an agent that reads code mentioning "429" or "unauthorized" is not misclassified.
@@ -433,7 +443,11 @@ State files, all safe to delete while Paperclip is stopped:
 
 When the account quota runs out and no fallback is allowed, the failed run carries
 `retryNotBefore` set to the reset time, so Paperclip waits for the reset instead of
-retrying into the same limit.
+retrying into the same limit. Until that reset, later runs on the same quota bucket
+(from any agent on the host) fail at once with `agy_quota_exhausted` and the same
+`retryNotBefore`, without starting agy. This reads only the cached record in
+`quota-state.json`; it never runs `agy usage`, so it costs nothing on a healthy
+account. Delete the file to clear it early.
 
 Quota is read with `agy usage --json` (agy 1.5.22+), falling back to the text table on
 older versions.
@@ -459,7 +473,7 @@ otherwise a 15-minute cooldown is used.
 npm install
 npm run build
 npm run typecheck
-npm test                       # 163 unit tests over captured agy fixtures, no agy needed
+npm test                       # 170 unit tests over captured agy fixtures, no agy needed
 npm run verify                 # build + test
 
 node scripts/verify-loader.mjs "$PWD"   # replays Paperclip's plugin-loader, hits live agy

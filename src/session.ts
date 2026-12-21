@@ -98,10 +98,13 @@ export const sessionCodec: AdapterSessionCodec = {
 };
 
 /**
- * agy resumes conversations natively but does not document an automatic
- * compaction strategy, so `nativeContextManagement` stays "unknown" and
- * Paperclip keeps its threshold-based session rotation active. These are the
- * same defaults Paperclip applies to the gemini_local lane this replaces.
+ * agy resumes conversations natively and auto-compacts long ones (the
+ * threshold follows the model's context window, or AGY_CLI_AUTO_COMPACT_OVERRIDE
+ * when set through the agent's `env`). Its print-mode behaviour on very long
+ * conversations has not been verified here, so `nativeContextManagement`
+ * stays "unknown" and Paperclip keeps its threshold-based session rotation as
+ * a backstop. These are the same defaults Paperclip applies to the
+ * gemini_local lane this replaces.
  */
 export const sessionManagement: AdapterSessionManagement = {
   supportsSessionResume: true,

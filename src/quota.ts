@@ -482,6 +482,40 @@ export async function checkAccountQuotaBucket(opts: {
 }
 
 /**
+ * The cached exhaustion state of one quota bucket, without probing agy.
+ *
+ * Returns the bucket only while it is recorded as exhausted and that record
+ * is still current (before its reset time, or within the reactive cooldown
+ * when no reset time is known). Used to refuse a run up front when fallback is
+ * off: a run started into an empty account only fails, after agy's cold start
+ * and Paperclip's prep. It never spawns `agy usage`, so a healthy or unknown
+ * account costs nothing here.
+ */
+export async function peekExhaustedQuotaBucket(opts: {
+  bucket: AgyQuotaBucket;
+  stateFilePath?: string;
+  now?: number;
+}): Promise<AgyBucketQuotaState | null> {
+  const now = opts.now ?? Date.now();
+  const stateFilePath = opts.stateFilePath ?? defaultQuotaStatePath();
+  const useDefaultCache = !opts.stateFilePath;
+  const isCurrentExhaustion = (state: AgyBucketQuotaState | undefined): state is AgyBucketQuotaState =>
+    !!state && state.exhausted && isBucketStateFresh(state, now);
+
+  const cachedMem = useDefaultCache ? memorySnapshot?.buckets[opts.bucket] : undefined;
+  if (cachedMem && isBucketStateFresh(cachedMem, now)) {
+    return cachedMem.exhausted ? cachedMem : null;
+  }
+  const disk = await readSnapshotFromDisk(stateFilePath);
+  if (!disk) return null;
+  if (useDefaultCache) {
+    memorySnapshot = mergeSnapshots(memorySnapshot, disk);
+  }
+  const cachedDisk = disk.buckets[opts.bucket];
+  return isCurrentExhaustion(cachedDisk) ? cachedDisk : null;
+}
+
+/**
  * Reset time for a quota error seen in run output: a scraped timestamp when it
  * is in the future and within MAX_SCRAPED_RESET_MS, otherwise now + the default
  * 15-minute cooldown.

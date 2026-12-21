@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `supportsToolRefreshOnResume` (while MCP passthrough is on). Paperclip wakes an agent
+  with `refreshTools` when it is granted tool access, and used to drop the agy
+  conversation and start fresh because the adapter did not declare this. Each run
+  already writes a fresh MCP config, so the resumed conversation sees the new tools.
+- `skillListingEnvKeys: []`, so Paperclip 2026.1221+ can list skills without decrypting
+  the agent's secrets. Older hosts ignore it.
+- With quota fallback off, a run on a quota bucket that is recorded as exhausted fails
+  at once with `agy_quota_exhausted`, `errorFamily: "provider_quota"` and the recorded
+  `retryNotBefore`, without starting agy. Only the cached record is read, so healthy
+  runs pay nothing. The stored conversation is kept for the run after the reset.
+
+### Fixed
+
+- agy 1.6.1's "Out of AI credits" is classified as quota exhaustion, so the run gets a
+  retry time instead of failing generically.
+
 ### Changed
 
 - The per-agent setting `fallbackToGeminiApiKey` is now `quotaFallback`. Paperclip
