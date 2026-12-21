@@ -5,9 +5,7 @@
  * them to settle before returning. The process runner from adapter-utils does
  * not take a signal, so the adapter tracks the spawned agy process through
  * `onSpawn` and stops it itself: SIGTERM to the process group, then SIGKILL
- * after the grace period (`taskkill /T`, then `/T /F`, on Windows). Killing agy
- * also closes its requests to the low-cost proxy, which cancels any in-flight
- * Gemini Batch job.
+ * after the grace period (`taskkill /T`, then `/T /F`, on Windows).
  */
 
 import { execFile } from "node:child_process";

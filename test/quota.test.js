@@ -359,7 +359,7 @@ test("execute() keeps Gemini API key fallback disabled by default until opted in
       `
 const args = process.argv.slice(2);
 if (args.includes("usage")) {
-  process.stdout.write("Gemini Models\\tWeekly Limit Remaining\\t0%\\t2099-12-08T13:03:06Z\\n");
+  process.stdout.write(JSON.stringify({ response: "Gemini Models\\tWeekly Limit Remaining\\t0%\\t2099-12-08T13:03:06Z\\n" }) + "\\n");
   process.exit(0);
 }
 process.stderr.write("Error: RESOURCE_EXHAUSTED 429\\n");
@@ -419,7 +419,7 @@ process.exit(1);
   }
 });
 
-test("execute() proactively falls back to Gemini API key with remapped CEO model and independent lowCostMode when globally opted in", async () => {
+test("execute() proactively falls back to Gemini API key with remapped CEO model when globally opted in", async () => {
   const { execute } = await import("../dist/execute.js");
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-exec-proactive-"));
   const statePath = path.join(tmpDir, "quota-state.json");
@@ -428,14 +428,12 @@ test("execute() proactively falls back to Gemini API key with remapped CEO model
   const prevStateEnv = process.env.AGY_QUOTA_STATE_PATH;
   const prevKeyEnv = process.env.GEMINI_API_KEY;
   const prevFallbackEnv = process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
-  const prevLowCostEnv = process.env.AGY_LOW_COST_MODE;
   const prevGlobalCfgEnv = process.env.AGY_GLOBAL_CONFIG_PATH;
 
   try {
     process.env.AGY_QUOTA_STATE_PATH = statePath;
     process.env.GEMINI_API_KEY = "AIzaHostFallbackKey";
     process.env.AGY_FALLBACK_TO_GEMINI_API_KEY = "true";
-    process.env.AGY_LOW_COST_MODE = "flex";
     process.env.AGY_GLOBAL_CONFIG_PATH = path.join(tmpDir, "missing-config.json");
     clearMemoryQuotaCache();
 
@@ -493,8 +491,6 @@ process.exit(0);
 
     assert.equal(result.exitCode, 0);
     assert.equal(result.billingType, "api");
-    // The proxy was started (see baseUrl below) but this fake agy never sent a
-    // model call through it, so nothing was actually served at the Flex rate.
     assert.equal(result.pricingContext?.serviceTier, "standard");
     assert.equal(result.model, "gemini-4-neon-xhigh");
     assert.equal(result.sessionParams?.authMode, "gemini");
@@ -513,7 +509,7 @@ process.exit(0);
       .map((line) => JSON.parse(line));
     assert.equal(invocations.length, 1);
     assert.equal(invocations[0].key, "AIzaHostFallbackKey");
-    assert.match(invocations[0].baseUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.doesNotMatch(invocations[0].baseUrl, /127\.0\.0\.1/, "no local proxy in front of the Gemini API");
     assert.ok(logs.join("").includes("gemini-pro-orchestrator-neon -> gemini-4-neon-xhigh"));
   } finally {
     if (prevStateEnv === undefined) delete process.env.AGY_QUOTA_STATE_PATH;
@@ -522,8 +518,6 @@ process.exit(0);
     else process.env.GEMINI_API_KEY = prevKeyEnv;
     if (prevFallbackEnv === undefined) delete process.env.AGY_FALLBACK_TO_GEMINI_API_KEY;
     else process.env.AGY_FALLBACK_TO_GEMINI_API_KEY = prevFallbackEnv;
-    if (prevLowCostEnv === undefined) delete process.env.AGY_LOW_COST_MODE;
-    else process.env.AGY_LOW_COST_MODE = prevLowCostEnv;
     if (prevGlobalCfgEnv === undefined) delete process.env.AGY_GLOBAL_CONFIG_PATH;
     else process.env.AGY_GLOBAL_CONFIG_PATH = prevGlobalCfgEnv;
     clearMemoryQuotaCache();

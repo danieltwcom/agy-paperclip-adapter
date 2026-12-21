@@ -93,7 +93,8 @@ export function formatQuotaBucketName(bucket: AgyQuotaBucket): string {
 }
 
 /**
- * Parse tab-separated `agy usage` output into structured quota windows.
+ * Parse the tab-separated usage table: the `response` text inside
+ * `agy usage --json` when its structured part is missing.
  */
 export function parseAgyUsageOutput(stdout: string): AgyQuotaWindow[] {
   const windows: AgyQuotaWindow[] = [];
@@ -145,8 +146,7 @@ function classifyUsageGroup(name: string): AgyQuotaBucket | null {
  * `command.data.groups[].buckets[]` with `remaining_fraction` (0..1, may be the
  * integer 1) and an optional `reset_time` (absent for an unused bucket). When
  * the structured part is missing, the tab-separated `response` text is parsed
- * instead. Returns null when the output is not usage JSON at all, so callers
- * can fall back to the text command on older agy versions.
+ * instead. Returns null when the output is not usage JSON at all.
  */
 export function parseAgyUsageJson(stdout: string): AgyQuotaWindow[] | null {
   let doc: unknown = null;
@@ -214,32 +214,21 @@ export function parseAgyUsageJson(stdout: string): AgyQuotaWindow[] | null {
 }
 
 /**
- * Read account quota windows, preferring `agy usage --json` and falling back to
- * the text table for agy versions older than 1.5.22.
+ * Read account quota windows with `agy usage --json` (agy 1.5.22+). There is no
+ * fallback to the text table: on an older agy the probe fails and callers
+ * treat the quota as unknown, instead of paying a second `agy usage` start.
  */
 export async function readAgyUsageWindows(opts: {
   command: string;
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
 }): Promise<AgyQuotaWindow[]> {
-  const base = ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage"];
-  try {
-    const { stdout } = await execAgyFile(opts.command, [...base, "--json"], {
-      env: opts.env,
-      timeout: opts.timeoutMs,
-      maxBuffer: 1024 * 1024,
-    });
-    const parsed = parseAgyUsageJson(stdout);
-    if (parsed && parsed.length > 0) return parsed;
-  } catch {
-    // Older agy rejects --json; use the text table below.
-  }
-  const { stdout } = await execAgyFile(opts.command, base, {
-    env: opts.env,
-    timeout: opts.timeoutMs,
-    maxBuffer: 1024 * 1024,
-  });
-  return parseAgyUsageOutput(stdout);
+  const { stdout } = await execAgyFile(
+    opts.command,
+    ["--settings", AGY_ACCOUNT_SETTINGS_JSON, "usage", "--json"],
+    { env: opts.env, timeout: opts.timeoutMs, maxBuffer: 1024 * 1024 },
+  );
+  return parseAgyUsageJson(stdout) ?? [];
 }
 
 /**

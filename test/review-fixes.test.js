@@ -5,17 +5,12 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import {
-  parseExtraArgsWithWarnings,
-  resolveEffectiveAgentPreferences,
-} from "../dist/config-env.js";
+import { parseExtraArgsWithWarnings } from "../dist/config-env.js";
 import { escapeCmdArgument } from "../dist/exec.js";
-import { startGeminiLowCostProxy, sweepOrphanedBatchJobs } from "../dist/gemini-proxy.js";
 import { readGlobalConfigFileDiagnostics } from "../dist/global-config.js";
 import {
   detectAgyAuthRequired,
@@ -30,7 +25,6 @@ import {
   addUsage,
   describeAttemptFailure,
   firstNonEmptyLine,
-  resolveReportedServiceTier,
 } from "../dist/result.js";
 import { sessionCodec } from "../dist/session.js";
 import { normalizeSkillLinkPath, syncSkills } from "../dist/skills.js";
@@ -299,139 +293,6 @@ test("addUsage sums and tolerates undefined", () => {
   );
 });
 
-// ── Service tier is observed, not assumed ──────────────────────────────────
-
-test("resolveReportedServiceTier only reports a discounted tier the proxy actually served", () => {
-  const stats = (flexTurns, batchTurns) => ({ flexTurns, batchTurns, flexRetries: 0, autoFallbacksToBatch: 0, batchJobsSubmitted: 0 });
-  assert.equal(resolveReportedServiceTier("account", stats(3, 0)), undefined);
-  assert.equal(resolveReportedServiceTier("gemini", null), "standard");
-  assert.equal(resolveReportedServiceTier("gemini", stats(0, 0)), "standard");
-  assert.equal(resolveReportedServiceTier("gemini", stats(4, 0)), "flex");
-  assert.equal(resolveReportedServiceTier("gemini", stats(0, 2)), "batch");
-  assert.equal(resolveReportedServiceTier("gemini", stats(5, 2)), "flex");
-  assert.equal(resolveReportedServiceTier("gemini", stats(1, 2)), "batch");
-});
-
-// ── Batch proxy ────────────────────────────────────────────────────────────
-
-async function startUpstream(handler) {
-  const server = http.createServer(async (req, res) => {
-    const chunks = [];
-    for await (const c of req) chunks.push(c);
-    const raw = Buffer.concat(chunks).toString("utf8");
-    await handler(req, res, raw ? JSON.parse(raw) : null);
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return {
-    baseUrl: `http://127.0.0.1:${server.address().port}`,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
-  };
-}
-
-test("batch mode answers non-SSE streamGenerateContent with a JSON array, and survives a garbled poll", async () => {
-  const dir = await tmp("agy-batch-array-");
-  let requests = [];
-  let polls = 0;
-  const upstream = await startUpstream((req, res, body) => {
-    if (req.url?.includes(":batchGenerateContent")) {
-      requests = body.batch.input_config.requests.requests;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ name: "batches/arr-1" }));
-      return;
-    }
-    if (req.url === "/v1beta/batches/arr-1") {
-      polls += 1;
-      if (polls === 1) {
-        // Garbled body: must be treated as transient, not abandon the job.
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end("{not json");
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          done: true,
-          metadata: { state: "BATCH_STATE_SUCCEEDED" },
-          response: {
-            inlinedResponses: {
-              inlinedResponses: requests.map((entry) => ({
-                metadata: entry.metadata,
-                response: { candidates: [{ content: { parts: [{ text: "OK" }] } }] },
-              })),
-            },
-          },
-        }),
-      );
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  const proxy = await startGeminiLowCostProxy({
-    mode: "batch",
-    upstreamBaseUrl: upstream.baseUrl,
-    batchTurnTimeoutSec: 30,
-    batchCoalesceMs: 0,
-    flexMaxRetries: 0,
-    batchPollIntervalsMs: [5],
-    batchJobsFilePath: path.join(dir, "jobs.json"),
-  });
-  try {
-    const res = await fetch(`${proxy.baseUrl}/v1beta/models/m:streamGenerateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": "array-key" },
-      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
-    });
-    assert.equal(res.status, 200);
-    const body = await res.json();
-    assert.ok(Array.isArray(body), "non-SSE stream form is an array");
-    assert.equal(body[0].candidates[0].content.parts[0].text, "OK");
-    assert.equal(polls, 2);
-  } finally {
-    await proxy.close();
-    await upstream.close();
-    await fs.rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("orphaned batch jobs from a dead process are cancelled; live ones and other keys are left alone", async () => {
-  const dir = await tmp("agy-batch-sweep-");
-  const jobsFilePath = path.join(dir, "jobs.json");
-  const cancelled = [];
-  const upstream = await startUpstream((req, res) => {
-    if (req.url?.endsWith(":cancel")) cancelled.push(req.url);
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end("{}");
-  });
-  const { createHash } = await import("node:crypto");
-  const keyHash = createHash("sha256").update("sweep-key").digest("hex").slice(0, 12);
-  const base = { model: "m", state: "BATCH_STATE_RUNNING", requestCount: 1, createdAt: "x", updatedAt: "x", upstreamBaseUrl: upstream.baseUrl, apiVersion: "v1beta" };
-  await fs.writeFile(
-    jobsFilePath,
-    JSON.stringify({
-      "batches/dead": { ...base, name: "batches/dead", pid: 111, keyHash },
-      "batches/alive": { ...base, name: "batches/alive", pid: 222, keyHash },
-      "batches/other-key": { ...base, name: "batches/other-key", pid: 111, keyHash: "ffffffffffff" },
-      "batches/legacy": { ...base, name: "batches/legacy" },
-    }),
-  );
-  try {
-    const result = await sweepOrphanedBatchJobs({
-      jobsFilePath,
-      upstreamBaseUrl: upstream.baseUrl,
-      apiKey: "sweep-key",
-      isAlive: (pid) => pid === 222,
-    });
-    assert.deepEqual(result, ["batches/dead"]);
-    assert.deepEqual(cancelled, ["/v1beta/batches/dead:cancel"]);
-    const ledger = JSON.parse(await fs.readFile(jobsFilePath, "utf8"));
-    assert.deepEqual(Object.keys(ledger).sort(), ["batches/alive", "batches/legacy", "batches/other-key"]);
-  } finally {
-    await upstream.close();
-    await fs.rm(dir, { recursive: true, force: true });
-  }
-});
-
 // ── Skills ─────────────────────────────────────────────────────────────────
 
 async function writeSkill(root, name) {
@@ -532,21 +393,11 @@ test("readGlobalConfigFileDiagnostics reports invalid JSON but not a missing fil
   try {
     assert.deepEqual(readGlobalConfigFileDiagnostics(path.join(dir, "none.json")), { config: {}, error: null });
     const bad = path.join(dir, "bad.json");
-    await fs.writeFile(bad, "{ lowCostMode: flex");
+    await fs.writeFile(bad, "{ swarmMode: on_demand");
     const res = readGlobalConfigFileDiagnostics(bad);
     assert.deepEqual(res.config, {});
     assert.match(res.error ?? "", /invalid JSON/);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
-});
-
-test("per-agent batch/flex tuning accepts strings from the settings form", () => {
-  const prefs = resolveEffectiveAgentPreferences(
-    { batchTurnTimeoutSec: "900", batchCoalesceMs: "0", flexMaxRetries: "2" },
-    { env: {}, hostEnv: {}, fileConfig: {} },
-  );
-  assert.equal(prefs.batchTurnTimeoutSec, 900);
-  assert.equal(prefs.batchCoalesceMs, 0);
-  assert.equal(prefs.flexMaxRetries, 2);
 });

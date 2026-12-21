@@ -12,7 +12,6 @@ import test from "node:test";
 
 import { buildAgyArgs } from "../dist/args.js";
 import { createRunCanceller } from "../dist/cancel.js";
-import { estimateApiCost, parseApiPricingTable, resolveApiRate } from "../dist/cost.js";
 import { execute } from "../dist/execute.js";
 import { readGlobalConfigFileDiagnostics } from "../dist/global-config.js";
 import { createServerAdapter } from "../dist/index.js";
@@ -167,7 +166,7 @@ test("parseAgyUsageJson falls back to the response text and rejects non-JSON", (
   assert.equal(parseAgyUsageJson(""), null);
 });
 
-test("readAgyUsageWindows uses --json and falls back to text on older agy", async () => {
+test("readAgyUsageWindows uses --json and does not fall back to the text table", async () => {
   const dir = await tmp("agy-usage-");
   try {
     const modern = await createFakeAgy(
@@ -180,15 +179,19 @@ process.stdout.write("Gemini Models\\tWeekly Limit Remaining\\t1%\\t\\n"); proce
     assert.equal(fromJson.length, 4);
     assert.equal(fromJson[0].remainingPct, 79.2);
 
+    // agy older than 1.5.22 rejects --json: the probe fails instead of starting agy a second time.
     const oldDir = await tmp("agy-usage-old-");
+    const calls = path.join(oldDir, "calls.log");
     const old = await createFakeAgy(
       oldDir,
-      `const a = process.argv.slice(2);
+      `import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(calls)}, "call\\n");
+const a = process.argv.slice(2);
 if (a.includes("--json")) { process.stderr.write("Error: flags provided but not defined: -json\\n"); process.exit(1); }
 process.stdout.write("Gemini Models\\tWeekly Limit Remaining\\t42%\\t2026-12-20T04:10:27Z\\n"); process.exit(0);`,
     );
-    const fromText = await readAgyUsageWindows({ command: old, env: process.env, timeoutMs: 15000 });
-    assert.deepEqual(fromText.map((w) => w.remainingPct), [42]);
+    await assert.rejects(readAgyUsageWindows({ command: old, env: process.env, timeoutMs: 15000 }));
+    assert.equal((await fs.readFile(calls, "utf8")).trim().split(/\r?\n/).length, 1);
     await fs.rm(oldDir, { recursive: true, force: true });
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
@@ -445,35 +448,7 @@ test("execute() leaves retryNotBefore unset on success", async () => {
 
 // ── Cost estimates ──────────────────────────────────────────────────────────
 
-test("apiPricing: parsing, prefix matching and the Batch/Flex discount", () => {
-  const { table, invalid } = parseApiPricingTable({
-    "Gemini-4-Neon": { inputPerMTokUsd: 2, outputPerMTokUsd: "12", cachedInputPerMTokUsd: 0.2 },
-    "gemini-4": { inputPerMTokUsd: 1, outputPerMTokUsd: 4 },
-    broken: { inputPerMTokUsd: -1, outputPerMTokUsd: 1 },
-    alsoBroken: "nope",
-  });
-  assert.deepEqual(invalid, ["broken", "alsoBroken"]);
-  assert.equal(resolveApiRate("models/gemini-4-neon-high", table).key, "gemini-4-neon");
-  assert.equal(resolveApiRate("gemini-4-carbon", table).key, "gemini-4");
-  assert.equal(resolveApiRate("claude-opus-5-5", table), null);
-
-  const usage = { inputTokens: 1_000_000, outputTokens: 500_000, cachedInputTokens: 2_000_000 };
-  const standard = estimateApiCost({ usage, model: "gemini-4-neon-high", table, serviceTier: "standard" });
-  // 1M x $2 + 2M cached x $0.20 + 0.5M x $12
-  assert.equal(standard.costUsd, 8.4);
-  assert.equal(standard.costStatus, "estimated");
-  assert.equal(standard.pricingProvenance.source, "operator");
-  assert.equal(standard.pricingProvenance.inputCentsPerMillion, "200");
-
-  const batch = estimateApiCost({ usage, model: "gemini-4-neon-high", table, serviceTier: "batch" });
-  assert.equal(batch.costUsd, 4.2);
-  assert.equal(batch.pricingProvenance.outputCentsPerMillion, "600");
-
-  assert.equal(estimateApiCost({ usage, model: "unknown-model", table }), null);
-  assert.equal(estimateApiCost({ usage: undefined, model: "gemini-4-neon", table }), null);
-});
-
-test("global config reads apiPricing and mcpPassthrough", async () => {
+test("global config reads mcpPassthrough", async () => {
   const dir = await tmp("agy-cfg-");
   try {
     const file = path.join(dir, "config.json");
@@ -481,37 +456,14 @@ test("global config reads apiPricing and mcpPassthrough", async () => {
       file,
       JSON.stringify({
         mcpPassthrough: "false",
-        apiPricing: { "gemini-4-neon": { inputPerMTokUsd: 2, outputPerMTokUsd: 12 }, junk: 1 },
       }),
     );
     const { config, error } = readGlobalConfigFileDiagnostics(file);
     assert.equal(error, null);
     assert.equal(config.mcpPassthrough, false);
-    assert.deepEqual(Object.keys(config.apiPricing), ["gemini-4-neon"]);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
-});
-
-test("execute() reports an estimated cost on API-key runs when apiPricing matches", async () => {
-  await withIsolatedState(async (dir) => {
-    const fakeAgy = await createFakeAgy(dir, `${PROBES}\nif (isProbe) process.exit(0);\n${OK_RUN}`);
-    const result = await execute(
-      baseCtx(dir, fakeAgy, {
-        config: {
-          authMethod: "gemini",
-          env: { GEMINI_API_KEY: "AIza-test" },
-          apiPricing: { "gemini-4-carbon": { inputPerMTokUsd: 1, outputPerMTokUsd: 4, cachedInputPerMTokUsd: 0.1 } },
-        },
-      }),
-    );
-    assert.equal(result.exitCode, 0);
-    assert.equal(result.billingType, "api");
-    // 1M x $1 + 2M cached x $0.10 + 0.5M x $4
-    assert.equal(result.costUsd, 3.2);
-    assert.equal(result.costStatus, "estimated");
-    assert.equal(result.pricingProvenance.source, "operator");
-  });
 });
 
 // ── Cancellation ────────────────────────────────────────────────────────────

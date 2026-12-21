@@ -24,14 +24,6 @@ import {
 import { AGY_ACCOUNT_SETTINGS_JSON, AGY_GEMINI_SETTINGS_JSON } from "./config-env.js";
 import { execAgyFile } from "./exec.js";
 
-export interface AdapterModelProfileDefinition {
-  key: string;
-  label: string;
-  description?: string;
-  adapterConfig: Record<string, unknown>;
-  source?: string;
-}
-
 export interface GeminiApiModelMeta {
   /** Base model id without `"models/"`, e.g. `"gemini-4-hydrogen"`. */
   id: string;
@@ -69,16 +61,6 @@ export const DEFAULT_AGY_MODEL = "auto";
 /** Minimal offline fallback used only when `agy` cannot be executed at all. */
 export const models: AdapterModel[] = [
   { id: DEFAULT_AGY_MODEL, label: "Antigravity default (agy chooses)" },
-];
-
-export const modelProfiles: AdapterModelProfileDefinition[] = [
-  {
-    key: "cheap",
-    label: "Gemini 4 Hydrogen (Low)",
-    description: "Cheapest Antigravity lane — use for mechanical or high-volume subtasks.",
-    adapterConfig: { model: "gemini-4-hydrogen-low" },
-    source: "adapter_default",
-  },
 ];
 
 /** Parse the tab-separated `agy models` table, ignoring the progress banner. */
@@ -289,7 +271,7 @@ export async function discoverAgyModelCatalog(opts?: {
       fetchedAt: Date.now(),
     };
 
-    // Keep the exported `models` and `modelProfiles` arrays refreshed in-place
+    // Keep the exported `models` array refreshed in-place
     // so any Paperclip host code inspecting `adapter.models` sees the live list.
     if (entries.length > 1) {
       models.splice(
@@ -297,16 +279,6 @@ export async function discoverAgyModelCatalog(opts?: {
         models.length,
         ...entries.map(({ id, label }) => ({ id, label })),
       );
-      const cheap = pickCheapestModelFromCatalog(entries);
-      if (cheap) {
-        modelProfiles[0] = {
-          key: "cheap",
-          label: cheap.label.replace(/\s*\[(?:Google account|Gemini API)\]$/, ""),
-          description: "Cheapest live Antigravity model — use for mechanical or high-volume subtasks.",
-          adapterConfig: { model: cheap.id },
-          source: "adapter_default",
-        };
-      }
     }
 
     catalogCache = { key: cacheKey, catalog };
@@ -324,23 +296,6 @@ export async function discoverAgyModelCatalog(opts?: {
     });
   }
   return promise;
-}
-
-/** Pick the lowest-cost live model from a discovered catalog (prefers low-tier Hydrogen/Flash). */
-export function pickCheapestModelFromCatalog(entries: AgyModelEntry[]): AgyModelEntry | null {
-  const candidates = entries.filter((e) => e.id !== DEFAULT_AGY_MODEL);
-  if (candidates.length === 0) return null;
-  const preferredOrder = [
-    (e: AgyModelEntry) => /hydrogen.*-low$/i.test(e.id),
-    (e: AgyModelEntry) => /flash-lite.*-low$/i.test(e.id),
-    (e: AgyModelEntry) => /flash.*-low$/i.test(e.id),
-    (e: AgyModelEntry) => /-low$/i.test(e.id),
-  ];
-  for (const predicate of preferredOrder) {
-    const found = candidates.find(predicate);
-    if (found) return found;
-  }
-  return candidates[candidates.length - 1] ?? null;
 }
 
 /** Rank effort suffix from highest to lowest for selecting the best live fallback tier. */

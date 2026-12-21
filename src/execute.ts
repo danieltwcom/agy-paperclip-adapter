@@ -1,12 +1,11 @@
 /**
  * Run one Paperclip heartbeat through the Antigravity CLI.
  *
- * Flow: resolve workspace cwd → build Paperclip env → resolve orthogonal auth,
- * fallback, and low-cost preferences (per-agent overriding global defaults) →
- * sync live CLI parameters & models → start local loopback Gemini proxy when
- * low-cost mode (`flex` / `batch` / `auto`) is active on a Gemini API turn →
- * spawn agy with `--input-format stream-json --output-format stream-json` →
- * parse NDJSON → map to an AdapterExecutionResult.
+ * Flow: resolve workspace cwd → build Paperclip env → resolve auth and
+ * fallback preferences (per-agent overriding global defaults) → sync live CLI
+ * parameters & models → spawn agy with `--input-format stream-json
+ * --output-format stream-json` → parse NDJSON → map to an
+ * AdapterExecutionResult.
  */
 
 import {
@@ -35,7 +34,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { buildAgyArgs, buildAgyStdinPayload, describeAgyArgs } from "./args.js";
-import { getAgyCliCapabilities, stripEffortSuffix } from "./cli-capabilities.js";
+import { getAgyCliCapabilities } from "./cli-capabilities.js";
 import {
   applyConfiguredEnv,
   hasSettingsArg,
@@ -46,11 +45,6 @@ import {
   type AgyAuthMode,
 } from "./config-env.js";
 import { ADAPTER_TYPE } from "./constants.js";
-import {
-  startGeminiLowCostProxy,
-  type GeminiProxyLease,
-  type GeminiProxyStats,
-} from "./gemini-proxy.js";
 import {
   DEFAULT_AGY_MODEL,
   defaultAgyCommand,
@@ -80,7 +74,6 @@ import {
   type FailureStreak,
 } from "./breaker.js";
 import { createRunCanceller } from "./cancel.js";
-import { estimateApiCost, parseApiPricingTable } from "./cost.js";
 import { readGlobalConfigFile } from "./global-config.js";
 import {
   findRejectedMcpServers,
@@ -94,7 +87,6 @@ import {
   applyWakeEnv,
   buildResultJson,
   describeAttemptFailure,
-  resolveReportedServiceTier,
   resolveRunCounters,
   resolveRunUsage,
   type PreviousAttemptSummary,
@@ -344,10 +336,6 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
 
   // ── Operator settings that live only in ~/.agy-paperclip/config.json ──────
   const globalFile = readGlobalConfigFile();
-  const apiPricing = {
-    ...(globalFile.apiPricing ?? {}),
-    ...parseApiPricingTable(config.apiPricing).table,
-  };
   const mcpPassthrough = asBoolean(config.mcpPassthrough, globalFile.mcpPassthrough ?? true);
 
   // ── Paperclip runtime MCP servers ─────────────────────────────────────────
@@ -394,7 +382,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
   const runtimeToolsGuidance =
     mcpLease && runtimeTools && typeof runtimeTools.guidance === "string" ? runtimeTools.guidance : null;
 
-  // ── Orthogonal auth, fallback, low-cost, and live CLI capability sync ─────
+  // ── Orthogonal auth, fallback, and live CLI capability sync ──────────────
   const hostEnv = executionTargetIsRemote ? {} : process.env;
   const prefs = resolveEffectiveAgentPreferences(config, { env, hostEnv });
   const geminiApiKey = resolveGeminiApiKey(env, hostEnv);
@@ -483,11 +471,13 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
     );
   }
 
-  if (initialAuthMode === "account" && prefs.lowCostMode !== "off") {
-    await onLog(
-      "stdout",
-      `[paperclip] Low-cost mode "${prefs.lowCostMode}" is configured (applies automatically whenever executing via Gemini API key; Google account subscription runs on plan quota).\n`,
-    );
+  for (const removed of ["lowCostMode", "apiPricing", "batchTurnTimeoutSec", "batchCoalesceMs", "flexMaxRetries"]) {
+    if (config[removed] !== undefined && config[removed] !== null && config[removed] !== "") {
+      await onLog(
+        "stdout",
+        `[paperclip] "${removed}" is set on this agent but is no longer supported (the Flex/Batch proxy and cost estimates were removed); it is ignored.\n`,
+      );
+    }
   }
 
   /** Why a quota-exhausted run cannot use the Gemini API key, as a log line. */
@@ -695,205 +685,147 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         delete attemptEnv.GEMINI_API_KEY;
       }
     }
-    let proxyLease: GeminiProxyLease | null = null;
+    const effectiveDisableSlashCommands =
+      built.swarmActivated && built.swarmTriggerReason !== "resumed"
+        ? false
+        : disableSlashCommands;
 
-    if (attemptAuthMode === "gemini" && prefs.lowCostMode !== "off") {
-      if (executionTargetIsRemote) {
-        await onLog(
-          "stdout",
-          `[paperclip] Low-cost mode "${prefs.lowCostMode}" requires local loopback proxying and is skipped on remote execution targets.\n`,
-        );
-      } else {
-        // Warn if Batch mode is requested for a model whose live metadata lacks batchGenerateContent
-        if (prefs.lowCostMode === "batch") {
-          const catalog = await getLiveCatalog();
-          const baseId = stripEffortSuffix(
-            attemptModel,
-            cliCaps?.effortLevels ?? catalog?.effortLevels,
-          ).toLowerCase();
-          const meta = catalog?.apiMetadataByBaseId.get(baseId);
-          if (meta && !meta.supportsBatch) {
-            await onLog(
-              "stdout",
-              `[paperclip] Warning: live Gemini API metadata indicates "${meta.id}" does not advertise batchGenerateContent support.\n`,
-            );
-          }
-        }
-
-        const upstreamBaseUrl =
-          attemptEnv.GOOGLE_GEMINI_BASE_URL?.trim() ||
-          hostEnv.GOOGLE_GEMINI_BASE_URL?.trim() ||
-          undefined;
-        proxyLease = await startGeminiLowCostProxy({
-          mode: prefs.lowCostMode,
-          upstreamBaseUrl,
-          batchTurnTimeoutSec: prefs.batchTurnTimeoutSec,
-          batchCoalesceMs: prefs.batchCoalesceMs,
-          flexMaxRetries: prefs.flexMaxRetries,
-          onLog: (msg) => onLog("stdout", msg),
-        });
-        attemptEnv.GOOGLE_GEMINI_BASE_URL = proxyLease.baseUrl;
-        await onLog(
-          "stdout",
-          `[paperclip] Gemini low-cost mode "${prefs.lowCostMode}" (strictly 50% off) active via local proxy ${proxyLease.baseUrl}.\n`,
-        );
-      }
+    if (built.swarmActivated) {
+      const details: string[] = [`trigger=${built.swarmTriggerReason}`];
+      if (prefs.swarmWorkerModel) details.push(`workerModel=${prefs.swarmWorkerModel}`);
+      if (prefs.swarmMaxWorkers !== null) details.push(`maxWorkers=${prefs.swarmMaxWorkers}`);
+      if (prefs.swarmWorkspace) details.push(`workspace=${prefs.swarmWorkspace}`);
+      await onLog("stdout", `[paperclip] Swarm active (${details.join(", ")}).\n`);
     }
 
-    try {
-      const effectiveDisableSlashCommands =
-        built.swarmActivated && built.swarmTriggerReason !== "resumed"
-          ? false
-          : disableSlashCommands;
+    if (disableSlashCommands && !effectiveDisableSlashCommands) {
+      await onLog(
+        "stdout",
+        "[paperclip] Suppressing --disable-slash-commands for this turn so agy expands /swarm.\n",
+      );
+    }
 
-      if (built.swarmActivated) {
-        const details: string[] = [`trigger=${built.swarmTriggerReason}`];
-        if (prefs.swarmWorkerModel) details.push(`workerModel=${prefs.swarmWorkerModel}`);
-        if (prefs.swarmMaxWorkers !== null) details.push(`maxWorkers=${prefs.swarmMaxWorkers}`);
-        if (prefs.swarmWorkspace) details.push(`workspace=${prefs.swarmWorkspace}`);
-        await onLog("stdout", `[paperclip] Swarm active (${details.join(", ")}).\n`);
-      }
-
-      if (disableSlashCommands && !effectiveDisableSlashCommands) {
-        await onLog(
-          "stdout",
-          "[paperclip] Suppressing --disable-slash-commands for this turn so agy expands /swarm.\n",
-        );
-      }
-
-      const commandNotes = [
-        ...describeAgyArgs({
-          cwd: effectiveExecutionCwd,
-          sandbox,
-          timeoutSec,
-          skillsAddDir,
-          mcpAddDir,
-          useStdin: true,
-          authMode: attemptAuthMode,
-        }),
-        ...(disableSlashCommands && !effectiveDisableSlashCommands
-          ? ["Suppressed --disable-slash-commands for this turn so agy expands /swarm."]
-          : []),
-        ...(proxyLease
-          ? [
-              `Routed Gemini API calls through local low-cost proxy (${prefs.lowCostMode}, strictly 50% off).`,
-            ]
-          : []),
-        ...built.notes,
-      ];
-
-      const args = buildAgyArgs({
-        prompt: built.prompt,
-        conversationId: resumeConversationId,
-        model: attemptModel,
-        effort,
-        mode,
-        validEffortLevels: cliCaps?.effortLevels,
-        validModes: cliCaps?.modes,
+    const commandNotes = [
+      ...describeAgyArgs({
         cwd: effectiveExecutionCwd,
+        sandbox,
+        timeoutSec,
         skillsAddDir,
         mcpAddDir,
-        sandbox,
-        disableSlashCommands: effectiveDisableSlashCommands,
-        agyAgent,
-        timeoutSec,
-        authMode: attemptAuthMode,
-        extraArgs,
         useStdin: true,
-      });
-      const stdinPayload = buildAgyStdinPayload(built.prompt);
-
-      if (onMeta) {
-        await onMeta({
-          adapterType: ADAPTER_TYPE,
-          command,
-          cwd: effectiveExecutionCwd,
-          commandNotes,
-          commandArgs: args,
-          env: buildInvocationEnvForLogs(attemptEnv),
-          prompt: built.prompt,
-          promptMetrics: built.promptMetrics,
-          context,
-        });
-      }
-
-      attemptSeq += 1;
-      const attemptId = `${runId}:${attemptSeq}`;
-      const liveUsage = createAgyUsageTracker();
-      let lastCheckpointAt = Date.now();
-      const attemptOnLog = ctx.onUsage
-        ? async (stream: "stdout" | "stderr", chunk: string) => {
-            await onLog(stream, chunk);
-            if (stream !== "stdout") return;
-            liveUsage.push(chunk);
-            if (Date.now() - lastCheckpointAt < USAGE_CHECKPOINT_INTERVAL_MS) return;
-            lastCheckpointAt = Date.now();
-            await reportUsage(
-              attemptId,
-              liveUsage.usage({ resumed: resumeConversationId !== null }),
-              attemptAuthMode,
-              attemptModel,
-              false,
-            );
-          }
-        : onLog;
-
-      const attemptStartedAt = Date.now();
-      const proc = await runAdapterExecutionTargetProcess(runId, executionTarget, command, args, {
-        cwd,
-        env: attemptEnv,
-        stdin: stdinPayload,
-        timeoutSec,
-        graceSec,
-        onSpawn: canceller.onSpawn,
-        onLog: attemptOnLog,
-        onRuntimeProgress: ctx.onRuntimeProgress,
-      });
-      canceller.clearProcess();
-
-      const parsedAttempt = parseAgyJsonl(proc.stdout);
-      // agy totals the whole conversation on a resumed run; bill this run only.
-      const runUsage = resolveRunUsage({
-        resumed: resumeConversationId !== null,
-        resultUsage: parsedAttempt.resultUsage,
-        stepUsage: parsedAttempt.stepUsage,
-        baseline:
-          resumeConversationId !== null && resumeConversationId === storedConversationId
-            ? storedConversationUsage
-            : null,
-      });
-      parsedAttempt.usage = runUsage.usage;
-      const resumedStored =
-        resumeConversationId !== null && resumeConversationId === storedConversationId;
-      const runCounters = resolveRunCounters({
-        resumed: resumeConversationId !== null,
-        numTurns: parsedAttempt.numTurns,
-        durationSeconds: parsedAttempt.durationSeconds,
-        baseline: resumedStored ? storedConversationTotals : null,
-        wallSeconds: (Date.now() - attemptStartedAt) / 1000,
-      });
-      await reportUsage(attemptId, parsedAttempt.usage, attemptAuthMode, attemptModel, true);
-
-      const statsSnapshot: GeminiProxyStats | null = proxyLease ? { ...proxyLease.stats } : null;
-      return {
-        proc,
-        parsed: parsedAttempt,
-        conversationUsage: runUsage.conversationUsage,
-        usageBasis: runUsage.basis,
-        runCounters,
         authMode: attemptAuthMode,
-        model: attemptModel,
-        proxyStats: statsSnapshot,
-        swarmActivated: built.swarmActivated,
-        instructionsHash: built.instructionsHash,
-        resumeConversationId,
-        built,
-      };
-    } finally {
-      if (proxyLease) {
-        await proxyLease.close();
-      }
+      }),
+      ...(disableSlashCommands && !effectiveDisableSlashCommands
+        ? ["Suppressed --disable-slash-commands for this turn so agy expands /swarm."]
+        : []),
+      ...built.notes,
+    ];
+
+    const args = buildAgyArgs({
+      prompt: built.prompt,
+      conversationId: resumeConversationId,
+      model: attemptModel,
+      effort,
+      mode,
+      validEffortLevels: cliCaps?.effortLevels,
+      validModes: cliCaps?.modes,
+      cwd: effectiveExecutionCwd,
+      skillsAddDir,
+      mcpAddDir,
+      sandbox,
+      disableSlashCommands: effectiveDisableSlashCommands,
+      agyAgent,
+      timeoutSec,
+      authMode: attemptAuthMode,
+      extraArgs,
+      useStdin: true,
+    });
+    const stdinPayload = buildAgyStdinPayload(built.prompt);
+
+    if (onMeta) {
+      await onMeta({
+        adapterType: ADAPTER_TYPE,
+        command,
+        cwd: effectiveExecutionCwd,
+        commandNotes,
+        commandArgs: args,
+        env: buildInvocationEnvForLogs(attemptEnv),
+        prompt: built.prompt,
+        promptMetrics: built.promptMetrics,
+        context,
+      });
     }
+
+    attemptSeq += 1;
+    const attemptId = `${runId}:${attemptSeq}`;
+    const liveUsage = createAgyUsageTracker();
+    let lastCheckpointAt = Date.now();
+    const attemptOnLog = ctx.onUsage
+      ? async (stream: "stdout" | "stderr", chunk: string) => {
+          await onLog(stream, chunk);
+          if (stream !== "stdout") return;
+          liveUsage.push(chunk);
+          if (Date.now() - lastCheckpointAt < USAGE_CHECKPOINT_INTERVAL_MS) return;
+          lastCheckpointAt = Date.now();
+          await reportUsage(
+            attemptId,
+            liveUsage.usage({ resumed: resumeConversationId !== null }),
+            attemptAuthMode,
+            attemptModel,
+            false,
+          );
+        }
+      : onLog;
+
+    const attemptStartedAt = Date.now();
+    const proc = await runAdapterExecutionTargetProcess(runId, executionTarget, command, args, {
+      cwd,
+      env: attemptEnv,
+      stdin: stdinPayload,
+      timeoutSec,
+      graceSec,
+      onSpawn: canceller.onSpawn,
+      onLog: attemptOnLog,
+      onRuntimeProgress: ctx.onRuntimeProgress,
+    });
+    canceller.clearProcess();
+
+    const parsedAttempt = parseAgyJsonl(proc.stdout);
+    // agy totals the whole conversation on a resumed run; bill this run only.
+    const runUsage = resolveRunUsage({
+      resumed: resumeConversationId !== null,
+      resultUsage: parsedAttempt.resultUsage,
+      stepUsage: parsedAttempt.stepUsage,
+      baseline:
+        resumeConversationId !== null && resumeConversationId === storedConversationId
+          ? storedConversationUsage
+          : null,
+    });
+    parsedAttempt.usage = runUsage.usage;
+    const resumedStored =
+      resumeConversationId !== null && resumeConversationId === storedConversationId;
+    const runCounters = resolveRunCounters({
+      resumed: resumeConversationId !== null,
+      numTurns: parsedAttempt.numTurns,
+      durationSeconds: parsedAttempt.durationSeconds,
+      baseline: resumedStored ? storedConversationTotals : null,
+      wallSeconds: (Date.now() - attemptStartedAt) / 1000,
+    });
+    await reportUsage(attemptId, parsedAttempt.usage, attemptAuthMode, attemptModel, true);
+
+    return {
+      proc,
+      parsed: parsedAttempt,
+      conversationUsage: runUsage.conversationUsage,
+      usageBasis: runUsage.basis,
+      runCounters,
+      authMode: attemptAuthMode,
+      model: attemptModel,
+      swarmActivated: built.swarmActivated,
+      instructionsHash: built.instructionsHash,
+      resumeConversationId,
+      built,
+    };
   };
 
   type Attempt = Awaited<ReturnType<typeof runAttempt>>;
@@ -1013,19 +945,8 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         : null;
 
     const billingType = attempt.authMode === "gemini" ? ("api" as const) : ("subscription" as const);
-    const serviceTier = resolveReportedServiceTier(attempt.authMode, attempt.proxyStats);
-    const pricingContext = serviceTier ? { serviceTier } : undefined;
-    const costEstimate =
-      attempt.authMode === "gemini"
-        ? estimateApiCost({ usage, model: attempt.model, table: apiPricing, serviceTier })
-        : null;
-    const costFields = costEstimate
-      ? {
-          costUsd: costEstimate.costUsd,
-          costStatus: costEstimate.costStatus,
-          pricingProvenance: costEstimate.pricingProvenance,
-        }
-      : {};
+    // API key runs are billed at the Gemini API's standard tier.
+    const pricingContext = attempt.authMode === "gemini" ? { serviceTier: "standard" } : undefined;
 
     if (canceller.cancelled) {
       return {
@@ -1044,7 +965,6 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         model: resolvedModel,
         billingType,
         ...(pricingContext ? { pricingContext } : {}),
-        ...costFields,
         resultJson: resultJsonFor(attempt),
       };
     }
@@ -1067,7 +987,6 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         model: resolvedModel,
         billingType,
         ...(pricingContext ? { pricingContext } : {}),
-        ...costFields,
         resultJson: resultJsonFor(attempt),
       };
     }
@@ -1101,7 +1020,6 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       model: resolvedModel,
       billingType,
       ...(pricingContext ? { pricingContext } : {}),
-      ...costFields,
       ...(failed && quotaExhausted && quotaRetryNotBefore ? { retryNotBefore: quotaRetryNotBefore } : {}),
       resultJson: resultJsonFor(attempt),
       summary: parsed.summary,

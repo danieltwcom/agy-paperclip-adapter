@@ -2,8 +2,8 @@
  * "Test Connection" probe for the agy adapter.
  *
  * Verifies CLI availability, live CLI parameter sync, primary auth method
- * (Google account or Gemini API key), optional quota fallback readiness,
- * independent Low-Cost Mode settings, and live model/Batch API compatibility.
+ * (Google account or Gemini API key), optional quota fallback readiness, and
+ * the live model catalog.
  */
 
 import type {
@@ -14,7 +14,7 @@ import type {
 } from "@paperclipai/adapter-utils";
 import { asBoolean, asNumber, asString } from "@paperclipai/adapter-utils/server-utils";
 
-import { getAgyCliCapabilities, stripEffortSuffix } from "./cli-capabilities.js";
+import { getAgyCliCapabilities } from "./cli-capabilities.js";
 import {
   AGY_ACCOUNT_SETTINGS_JSON,
   AGY_GEMINI_SETTINGS_JSON,
@@ -25,12 +25,10 @@ import {
   resolveGeminiApiKey,
 } from "./config-env.js";
 import { ADAPTER_TYPE, AGY_INSTALL_HINT } from "./constants.js";
-import { parseApiPricingTable } from "./cost.js";
 import { execAgyFile } from "./exec.js";
 import {
   defaultGlobalConfigPath,
   formatAuthModeLabel,
-  formatLowCostModeLabel,
   formatSwarmModeLabel,
   readGlobalConfigFileDiagnostics,
 } from "./global-config.js";
@@ -142,17 +140,7 @@ export async function testEnvironment(
       code: "agy_global_config_invalid",
       level: "warn",
       message: `Ignoring ${globalConfigPath}: ${globalConfigError}`,
-      hint: "Fix the JSON so global defaults (auth method, fallback, low-cost mode, swarm) apply.",
-    });
-  }
-
-  const invalidPricing = parseApiPricingTable(ctx.config.apiPricing).invalid;
-  if (invalidPricing.length > 0) {
-    checks.push({
-      code: "agy_api_pricing_invalid",
-      level: "warn",
-      message: `Ignoring apiPricing entries without valid rates: ${invalidPricing.join(", ")}`,
-      hint: "Each entry needs inputPerMTokUsd and outputPerMTokUsd (USD per million tokens); cachedInputPerMTokUsd is optional.",
+      hint: "Fix the JSON so global defaults (auth method, fallback, swarm) apply.",
     });
   }
 
@@ -202,7 +190,6 @@ export async function testEnvironment(
       message:
         `Auth: ${formatAuthModeLabel(prefs.authMethod)} | ` +
         `API fallback: ${prefs.fallbackToGeminiApiKey ? "Enabled" : "Disabled"} | ` +
-        `Low-cost mode: ${formatLowCostModeLabel(prefs.lowCostMode)} | ` +
         `Swarm: ${formatSwarmModeLabel(prefs.swarmMode)}.`,
     });
 
@@ -417,7 +404,7 @@ export async function testEnvironment(
       }
     }
 
-    // Model & Batch API capability diagnostics
+    // Model diagnostics
     const effectiveGeminiModel =
       configuredModel.length > 0 && configuredModel !== "auto"
         ? resolveApiFallbackModel(configuredModel, {
@@ -447,33 +434,6 @@ export async function testEnvironment(
           ? `Agent is pinned to model "${configuredModel}" (Gemini API live mapping: "${effectiveGeminiModel.model}").`
           : `Agent is pinned to model "${configuredModel}".`,
       });
-    }
-
-    if (prefs.lowCostMode === "batch" || prefs.lowCostMode === "auto") {
-      if (effectiveGeminiModel && catalog && catalog.apiMetadataByBaseId.size > 0) {
-        const baseId = stripEffortSuffix(
-          effectiveGeminiModel.model,
-          catalog.effortLevels,
-        ).toLowerCase();
-        const meta = catalog.apiMetadataByBaseId.get(baseId);
-        if (meta) {
-          checks.push({
-            code: meta.supportsBatch ? "agy_batch_supported" : "agy_batch_unsupported",
-            level: meta.supportsBatch ? "info" : "warn",
-            message: meta.supportsBatch
-              ? `Live Gemini API metadata confirms "${meta.id}" supports batchGenerateContent (50% off).`
-              : `Live Gemini API metadata indicates "${meta.id}" does not support batchGenerateContent.`,
-          });
-        }
-      }
-      if (prefs.lowCostMode === "batch" && timeoutSec > 0 && timeoutSec < 3600) {
-        checks.push({
-          code: "agy_batch_timeout_short",
-          level: "warn",
-          message: `Run timeout (${timeoutSec}s) may be short for multi-turn Gemini Batch API jobs.`,
-          hint: "Consider setting Run timeout >= 3600s for Batch mode, or use Flex / Auto mode for faster 50%-off streaming.",
-        });
-      }
     }
   }
 

@@ -141,10 +141,9 @@ test("execute() does not fall back to the paid key on a rate limit when quota is
 import fs from "node:fs";
 const args = process.argv.slice(2);
 if (args.includes("--version") || args.includes("--help") || args.at(-1) === "models") process.exit(0);
-// Old agy: no usage --json, text table only.
-if (args.at(-2) === "usage" && args.at(-1) === "--json") process.exit(1);
-if (args.at(-1) === "usage") {
-  process.stdout.write(${JSON.stringify(HEALTHY_TABLE)});
+// agy usage --json can carry the text table in its response field.
+if (args.at(-2) === "usage" && args.at(-1) === "--json") {
+  process.stdout.write(JSON.stringify({ response: ${JSON.stringify(HEALTHY_TABLE)} }) + "\\n");
   process.exit(0);
 }
 const settingsIdx = args.indexOf("--settings");

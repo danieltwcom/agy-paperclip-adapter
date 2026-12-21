@@ -1,6 +1,6 @@
 /**
  * Helpers for parsing operator-configured environment variables, extra CLI
- * arguments, orthogonal authentication / fallback / low-cost preferences, and
+ * arguments, orthogonal authentication / fallback preferences, and
  * live API-fallback model resolution from Paperclip's `adapterConfig`.
  */
 
@@ -14,20 +14,16 @@ import {
 
 import {
   normalizeAuthMode,
-  parseNonNegativeInt,
-  parsePositiveNumber,
-  normalizeLowCostMode,
   normalizeSwarmMode,
   normalizeSwarmWorkspace,
   resolveEffectiveGlobalSettings,
   type AgyAuthMode,
   type AgyGlobalConfigFile,
-  type AgyLowCostMode,
   type AgySwarmMode,
   type AgySwarmWorkspace,
 } from "./global-config.js";
 
-export type { AgyAuthMode, AgyLowCostMode, AgySwarmMode, AgySwarmWorkspace } from "./global-config.js";
+export type { AgyAuthMode, AgySwarmMode, AgySwarmWorkspace } from "./global-config.js";
 
 /**
  * Raw per-agent value stored in `config.modelProvider`:
@@ -45,11 +41,7 @@ const DEFAULT_FALLBACK_MODEL_FOR_UNSUPPORTED = "gemini-4-neon-xhigh";
 export interface AgyResolvedAgentPreferences {
   authMethod: AgyAuthMode;
   fallbackToGeminiApiKey: boolean;
-  lowCostMode: AgyLowCostMode;
   fallbackModel: string;
-  batchTurnTimeoutSec: number;
-  batchCoalesceMs: number;
-  flexMaxRetries: number;
   swarmMode: AgySwarmMode;
   swarmWorkerModel: string;
   swarmMaxWorkers: number | null;
@@ -116,16 +108,8 @@ export function resolveEffectiveAgentPreferences(
     fallbackToGeminiApiKey = false;
   }
 
-  const perAgentLowCost = normalizeLowCostMode(config.lowCostMode ?? config.apiTier);
-  const lowCostMode: AgyLowCostMode = perAgentLowCost ?? globalSettings.lowCostMode;
-
   const perAgentFallbackModel = asString(config.fallbackModel, "").trim();
   const fallbackModel = perAgentFallbackModel || globalSettings.fallbackModel;
-
-  // The settings form stores numbers as strings, so accept both.
-  const perAgentBatchTimeout = parsePositiveNumber(config.batchTurnTimeoutSec);
-  const perAgentCoalesceMs = parseNonNegativeInt(config.batchCoalesceMs);
-  const perAgentFlexRetries = parseNonNegativeInt(config.flexMaxRetries);
 
   const perAgentSwarmMode = normalizeSwarmMode(config.swarmMode);
   const swarmMode: AgySwarmMode = perAgentSwarmMode ?? globalSettings.swarmMode;
@@ -150,11 +134,7 @@ export function resolveEffectiveAgentPreferences(
   return {
     authMethod,
     fallbackToGeminiApiKey,
-    lowCostMode,
     fallbackModel,
-    batchTurnTimeoutSec: perAgentBatchTimeout ?? globalSettings.batchTurnTimeoutSec,
-    batchCoalesceMs: perAgentCoalesceMs ?? globalSettings.batchCoalesceMs,
-    flexMaxRetries: perAgentFlexRetries ?? globalSettings.flexMaxRetries,
     swarmMode,
     swarmWorkerModel,
     swarmMaxWorkers,
