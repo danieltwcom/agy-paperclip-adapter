@@ -14,7 +14,6 @@ import {
 } from "./cli-capabilities.js";
 import {
   formatAuthModeLabel,
-  formatLowCostModeLabel,
   formatSwarmModeLabel,
   formatSwarmWorkspaceLabel,
   resolveEffectiveGlobalSettings,
@@ -98,29 +97,6 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
           "Default is Disabled. Opt in per-agent here, or enable globally for all agents by setting " +
           "AGY_FALLBACK_TO_GEMINI_API_KEY=true in ~/.paperclip/instances/default/.env (or host env) " +
           "or {\"quotaFallback\": true} in ~/.agy-paperclip/config.json (hot-reloaded without restarting Paperclip).",
-        group: "Runtime",
-      },
-      {
-        key: "lowCostMode",
-        label: "Low-cost mode (50% off Gemini API)",
-        type: "select",
-        options: [
-          {
-            label: `Use global default (Currently: ${formatLowCostModeLabel(globalDefaults.lowCostMode)})`,
-            value: "",
-          },
-          { label: "Off — Standard pricing (fastest)", value: "off" },
-          { label: "Auto — 50% off (Flex streaming, falls back to Batch API on 503)", value: "auto" },
-          { label: "Flex — 50% off (synchronous streaming, retries on 503)", value: "flex" },
-          { label: "Batch API — 50% off (async queue + cross-agent batching)", value: "batch" },
-        ],
-        default: "",
-        hint:
-          "Independent of auth method: strictly stays at 50% off whenever executing via Gemini API key " +
-          "(never escalates to full-price Standard), and is preserved as a no-op on Google account subscription. " +
-          "Batch (and Auto once Flex is shed) submits every model turn of a run as its own Batch API job; " +
-          "each job can take minutes or longer, so a multi-turn run can take hours. Prefer Flex for interactive work. " +
-          "Enable globally via AGY_LOW_COST_MODE=auto|flex|batch in ~/.paperclip/instances/default/.env or ~/.agy-paperclip/config.json.",
         group: "Runtime",
       },
       {
@@ -317,34 +293,6 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         label: "Environment variables",
         type: "textarea",
         hint: "KEY=VALUE per line, passed to the agy child process (e.g. GEMINI_API_KEY=... or Paperclip Secrets).",
-        group: "Advanced",
-      },
-      {
-        key: "batchTurnTimeoutSec",
-        label: "Batch API per-turn wait cap (seconds)",
-        type: "number",
-        hint:
-          `Maximum seconds the local Batch proxy waits for a single Batch API job before cancelling it ` +
-          `(never escalates to Standard pricing). Leave blank to use the global default ` +
-          `(currently ${globalDefaults.batchTurnTimeoutSec}s; AGY_BATCH_TURN_TIMEOUT_SEC).`,
-        group: "Advanced",
-      },
-      {
-        key: "batchCoalesceMs",
-        label: "Batch API coalescing window (ms)",
-        type: "number",
-        hint:
-          `How long to wait for other agents' turns to share one Batch API job. 0 submits immediately. ` +
-          `Leave blank for the global default (currently ${globalDefaults.batchCoalesceMs}ms; AGY_BATCH_COALESCE_MS).`,
-        group: "Advanced",
-      },
-      {
-        key: "flexMaxRetries",
-        label: "Flex retries when shed",
-        type: "number",
-        hint:
-          `Retries (with backoff) when the Flex tier sheds a request (HTTP 503). ` +
-          `Leave blank for the global default (currently ${globalDefaults.flexMaxRetries}; AGY_FLEX_MAX_RETRIES).`,
         group: "Advanced",
       },
       {

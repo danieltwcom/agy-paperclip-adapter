@@ -10,7 +10,6 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 
 import type { AgyAuthMode } from "./config-env.js";
-import type { GeminiProxyStats } from "./gemini-proxy.js";
 import type { AgyParsedStream } from "./parse.js";
 
 /** First non-empty trimmed line, or null (never ""), so `??` chains fall through. */
@@ -40,23 +39,6 @@ export function describeAttemptFailure(input: {
       ? "agy exited without emitting a result event; the stream-json output was truncated."
       : `agy exited with code ${input.exitCode ?? -1}`)
   );
-}
-
-/**
- * Service tier to report for pricing. Based only on what the low-cost proxy
- * actually served: configuring flex/batch does not by itself make a run
- * cheaper (the proxy can be skipped on remote targets, or a run can fail
- * before any model call). Mixed runs report the tier that served more turns.
- */
-export function resolveReportedServiceTier(
-  authMode: AgyAuthMode,
-  proxyStats: GeminiProxyStats | null,
-): string | undefined {
-  if (authMode !== "gemini") return undefined;
-  if (!proxyStats) return "standard";
-  const { flexTurns, batchTurns } = proxyStats;
-  if (flexTurns === 0 && batchTurns === 0) return "standard";
-  return batchTurns > flexTurns ? "batch" : "flex";
 }
 
 /** Add two usage summaries (either may be undefined). */

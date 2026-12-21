@@ -7,13 +7,12 @@
  * adapter reads global settings from:
  *
  *   1. Environment variables (`AGY_AUTH_METHOD`, `AGY_FALLBACK_TO_GEMINI_API_KEY`,
- *      `AGY_LOW_COST_MODE`, `AGY_FALLBACK_MODEL`, `AGY_BATCH_TURN_TIMEOUT_SEC`,
- *      `AGY_BATCH_COALESCE_MS`, `AGY_FLEX_MAX_RETRIES`) — set in host env or
+ *      `AGY_FALLBACK_MODEL`, `AGY_SWARM_*`) — set in host env or
  *      `~/.paperclip/instances/default/.env`
  *   2. Optional hot-reloaded JSON file `~/.agy-paperclip/config.json` (no
  *      Paperclip restart required when edited)
  *   3. Safe built-in defaults (`authMethod: "account"`,
- *      `fallbackToGeminiApiKey: false`, `lowCostMode: "off"`)
+ *      `fallbackToGeminiApiKey: false`)
  *
  * Per-agent UI settings always override global defaults when explicitly set;
  * when left on "Use global default", `getConfigSchema()` dynamically renders the
@@ -24,27 +23,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { parseApiPricingTable, type AgyApiPricingTable } from "./cost.js";
-
 export type AgyAuthMode = "account" | "gemini";
-export type AgyLowCostMode = "off" | "auto" | "flex" | "batch";
 export type AgySwarmMode = "off" | "on_demand" | "always";
 export type AgySwarmWorkspace = "" | "inherit" | "share" | "branch";
 
 export interface AgyGlobalConfigFile {
   authMethod?: AgyAuthMode;
   fallbackToGeminiApiKey?: boolean;
-  lowCostMode?: AgyLowCostMode;
   fallbackModel?: string;
-  batchTurnTimeoutSec?: number;
-  batchCoalesceMs?: number;
-  flexMaxRetries?: number;
   swarmMode?: AgySwarmMode;
   swarmWorkerModel?: string;
   swarmMaxWorkers?: number;
   swarmWorkspace?: AgySwarmWorkspace;
-  /** Operator rate card for Gemini API key cost estimates (see cost.ts). */
-  apiPricing?: AgyApiPricingTable;
   /** Pass Paperclip's runtime MCP servers to agy (default true). */
   mcpPassthrough?: boolean;
 }
@@ -52,11 +42,7 @@ export interface AgyGlobalConfigFile {
 export interface AgyEffectiveGlobalSettings {
   authMethod: AgyAuthMode;
   fallbackToGeminiApiKey: boolean;
-  lowCostMode: AgyLowCostMode;
   fallbackModel: string;
-  batchTurnTimeoutSec: number;
-  batchCoalesceMs: number;
-  flexMaxRetries: number;
   swarmMode: AgySwarmMode;
   swarmWorkerModel: string;
   swarmMaxWorkers: number | null;
@@ -64,14 +50,9 @@ export interface AgyEffectiveGlobalSettings {
   sources: {
     authMethod: "env" | "file" | "default";
     fallbackToGeminiApiKey: "env" | "file" | "default";
-    lowCostMode: "env" | "file" | "default";
     swarmMode: "env" | "file" | "default";
   };
 }
-
-export const DEFAULT_BATCH_TURN_TIMEOUT_SEC = 1800;
-export const DEFAULT_BATCH_COALESCE_MS = 2000;
-export const DEFAULT_FLEX_MAX_RETRIES = 5;
 
 export function defaultGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.AGY_GLOBAL_CONFIG_PATH?.trim();
@@ -96,16 +77,6 @@ export function normalizeAuthMode(raw: unknown): AgyAuthMode | null {
   const val = raw.trim().toLowerCase();
   if (val === "gemini" || val === "api" || val === "gemini_api") return "gemini";
   if (val === "account" || val === "google" || val === "oauth") return "account";
-  return null;
-}
-
-export function normalizeLowCostMode(raw: unknown): AgyLowCostMode | null {
-  if (typeof raw !== "string") return null;
-  const val = raw.trim().toLowerCase();
-  if (val === "off" || val === "standard" || val === "none") return "off";
-  if (val === "auto") return "auto";
-  if (val === "flex") return "flex";
-  if (val === "batch") return "batch";
   return null;
 }
 
@@ -192,17 +163,9 @@ export function readGlobalConfigFileDiagnostics(configPath?: string): {
       const b = parseBoolString(rawFallback);
       if (b !== null) out.fallbackToGeminiApiKey = b;
     }
-    const lowCost = normalizeLowCostMode(rec.lowCostMode ?? rec.apiTier);
-    if (lowCost) out.lowCostMode = lowCost;
     if (typeof rec.fallbackModel === "string" && rec.fallbackModel.trim().length > 0) {
       out.fallbackModel = rec.fallbackModel.trim();
     }
-    const batchTimeout = parsePositiveNumber(rec.batchTurnTimeoutSec);
-    if (batchTimeout !== null) out.batchTurnTimeoutSec = batchTimeout;
-    const coalesce = parseNonNegativeInt(rec.batchCoalesceMs);
-    if (coalesce !== null) out.batchCoalesceMs = coalesce;
-    const retries = parseNonNegativeInt(rec.flexMaxRetries);
-    if (retries !== null) out.flexMaxRetries = retries;
     const swarmMode = normalizeSwarmMode(rec.swarmMode);
     if (swarmMode) out.swarmMode = swarmMode;
     if (typeof rec.swarmWorkerModel === "string" && rec.swarmWorkerModel.trim().length > 0) {
@@ -212,10 +175,6 @@ export function readGlobalConfigFileDiagnostics(configPath?: string): {
     if (maxWorkers !== null && maxWorkers > 0) out.swarmMaxWorkers = maxWorkers;
     const swarmWorkspace = normalizeSwarmWorkspace(rec.swarmWorkspace);
     if (swarmWorkspace !== null) out.swarmWorkspace = swarmWorkspace;
-    if (rec.apiPricing !== undefined) {
-      const pricing = parseApiPricingTable(rec.apiPricing);
-      if (Object.keys(pricing.table).length > 0) out.apiPricing = pricing.table;
-    }
     if (typeof rec.mcpPassthrough === "boolean") {
       out.mcpPassthrough = rec.mcpPassthrough;
     } else if (typeof rec.mcpPassthrough === "string") {
@@ -277,33 +236,9 @@ export function resolveEffectiveGlobalSettings(opts?: {
     fallbackSource = "file";
   }
 
-  // 3. Low-cost mode (default: "off" — Standard pricing)
-  const envLowCost = normalizeLowCostMode(readEnv("AGY_LOW_COST_MODE") ?? readEnv("AGY_GEMINI_API_TIER"));
-  let lowCostMode: AgyLowCostMode = "off";
-  let lowCostSource: "env" | "file" | "default" = "default";
-  if (envLowCost) {
-    lowCostMode = envLowCost;
-    lowCostSource = "env";
-  } else if (fileCfg.lowCostMode) {
-    lowCostMode = fileCfg.lowCostMode;
-    lowCostSource = "file";
-  }
-
   const fallbackModel = (readEnv("AGY_FALLBACK_MODEL") ?? fileCfg.fallbackModel ?? "").trim();
-  const batchTurnTimeoutSec =
-    parsePositiveNumber(readEnv("AGY_BATCH_TURN_TIMEOUT_SEC")) ??
-    fileCfg.batchTurnTimeoutSec ??
-    DEFAULT_BATCH_TURN_TIMEOUT_SEC;
-  const batchCoalesceMs =
-    parseNonNegativeInt(readEnv("AGY_BATCH_COALESCE_MS")) ??
-    fileCfg.batchCoalesceMs ??
-    DEFAULT_BATCH_COALESCE_MS;
-  const flexMaxRetries =
-    parseNonNegativeInt(readEnv("AGY_FLEX_MAX_RETRIES")) ??
-    fileCfg.flexMaxRetries ??
-    DEFAULT_FLEX_MAX_RETRIES;
 
-  // 4. Swarm settings (default: swarmMode "off")
+  // 3. Swarm settings (default: swarmMode "off")
   const envSwarmMode = normalizeSwarmMode(readEnv("AGY_SWARM_MODE"));
   let swarmMode: AgySwarmMode = "off";
   let swarmSource: "env" | "file" | "default" = "default";
@@ -329,11 +264,7 @@ export function resolveEffectiveGlobalSettings(opts?: {
   return {
     authMethod,
     fallbackToGeminiApiKey,
-    lowCostMode,
     fallbackModel,
-    batchTurnTimeoutSec,
-    batchCoalesceMs,
-    flexMaxRetries,
     swarmMode,
     swarmWorkerModel,
     swarmMaxWorkers,
@@ -341,23 +272,9 @@ export function resolveEffectiveGlobalSettings(opts?: {
     sources: {
       authMethod: authSource,
       fallbackToGeminiApiKey: fallbackSource,
-      lowCostMode: lowCostSource,
       swarmMode: swarmSource,
     },
   };
-}
-
-export function formatLowCostModeLabel(mode: AgyLowCostMode): string {
-  switch (mode) {
-    case "auto":
-      return "Auto — 50% off (Flex -> Batch on 503)";
-    case "flex":
-      return "Flex — 50% off";
-    case "batch":
-      return "Batch API — 50% off";
-    default:
-      return "Off (Standard)";
-  }
 }
 
 export function formatAuthModeLabel(mode: AgyAuthMode): string {

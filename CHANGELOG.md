@@ -35,6 +35,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - agy 1.6.1's "Out of AI credits" is classified as quota exhaustion, so the run gets a
   retry time instead of failing generically.
 
+### Removed
+
+- Low-cost mode (`lowCostMode`, `AGY_LOW_COST_MODE`) and its local Flex/Batch proxy,
+  with `batchTurnTimeoutSec`, `batchCoalesceMs`, `flexMaxRetries` and their
+  environment variables and `~/.agy-paperclip/batch-jobs.json`. agy talks to the
+  Gemini API directly again. Agents that still set one of these get a log line saying
+  it is ignored.
+- `apiPricing` cost estimates. Key-billed runs no longer report `costUsd`; Paperclip's
+  own rate card prices them.
+- The cheapest-model profile (`listModelProfiles`).
+- Reading quota from the text table of `agy usage`. The adapter needs
+  `agy usage --json` (agy 1.5.22 or newer) to read quota.
+
 ### Changed
 
 - The per-agent setting `fallbackToGeminiApiKey` is now `quotaFallback`. Paperclip

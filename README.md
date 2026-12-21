@@ -22,7 +22,6 @@ On top of the `gemini_local` feature set it adds:
 - A shared quota cache read from `agy usage`, so agents stop and wait for the reset
   instead of hammering an exhausted account, and a short rate limit is not mistaken
   for an exhausted quota.
-- Low-cost mode (Flex, Batch or Auto) for key-billed runs, at 50% of Standard pricing.
 - Paperclip skills delivered as real agy skills, per agent.
 - Paperclip MCP servers and run-scoped control tools passed to agy for each run.
 - agy's native `/swarm` coordinator, on demand or always.
@@ -36,11 +35,10 @@ On top of the `gemini_local` feature set it adds:
   it matches current Paperclip (CI also builds against the latest release).
 - Node.js >= 24.11.0
 - `agy` on `PATH`, already signed in to Antigravity. agy 1.5.22 or newer is
-  recommended: older versions still run, but quota is read from the text table of
-  `agy usage` instead of `--json`, and **Test environment** cannot use
-  `agy login --status`.
-- Optional: a Google AI Studio `GEMINI_API_KEY`, only if you want the API key backend,
-  fallback or low-cost mode.
+  recommended: older versions still run, but the adapter cannot read quota without
+  `agy usage --json`, and **Test environment** cannot use `agy login --status`.
+- Optional: a Google AI Studio `GEMINI_API_KEY`, only if you want the API key backend
+  or the fallback to it.
 
 Verify agy independently first:
 
@@ -88,7 +86,7 @@ npm run build
 
 Then restart Paperclip, or reload the agy adapter while no run is active. A reload
 picks up changes to the entry modules (`execute`, `testEnvironment`, the settings form);
-changes deeper in the adapter (argument building, parsing, the low-cost proxy) need a
+changes deeper in the adapter (argument building, parsing, quota) need a
 Paperclip restart, because Node keeps those modules cached.
 
 ## Configuration
@@ -105,7 +103,6 @@ what it currently is.
 | `command` | `agy` | Executable name or absolute path (`AGY_COMMAND` on the host sets the default) |
 | `modelProvider` | `account` *(global)* | Authentication method: `account` = local Google account login, `gemini` = Google AI Studio `GEMINI_API_KEY` (billed to the key) |
 | `quotaFallback` | disabled *(global)* | `enabled` retries on `GEMINI_API_KEY` when the Google account quota is exhausted. See [Cost safety](#cost-safety-and-state-files). Formerly `fallbackToGeminiApiKey`, which is still read when `quotaFallback` is unset; it was renamed because Paperclip redacts config keys ending in `ApiKey` in its revision history |
-| `lowCostMode` | `off` *(global)* | `off` \| `auto` \| `flex` \| `batch`. Only affects key-billed runs; a no-op on the Google account |
 | `model` | `auto` | `auto` lets agy choose; otherwise any id from `agy models` (the form lists them live) |
 | `fallbackModel` | *(unset, global)* | Model used when running on the API key. Blank = keep Gemini models as-is and map account-only models automatically |
 | `effort` | *(unset)* | `agy --effort`. Options are read live from `agy --help` (agy 1.6.0: `none`, `low`, `medium`, `high`, `xhigh`, `max`). Dropped automatically when `model` already encodes an effort tier (e.g. `gemini-4-neon-high`) or is an Orchestrator, because agy rejects `--model` + `--effort` together. See [Supported models](#supported-models) |
@@ -146,13 +143,9 @@ what it currently is.
 |---|---|---|
 | `extraArgs` | `[]` | Extra agy arguments, one per line or space separated. Unterminated quotes are reported as a warning |
 | `env` | *(unset)* | `KEY=VALUE` per line, passed to the child process. Bind `GEMINI_API_KEY` here from Paperclip Secrets |
-| `batchTurnTimeoutSec` | `1800` *(global)* | How long the Batch proxy waits for one Batch API job before cancelling it |
-| `batchCoalesceMs` | `2000` *(global)* | Window for sharing one Batch API job across agents. `0` submits at once |
-| `flexMaxRetries` | `5` *(global)* | Retries with backoff when the Flex tier sheds a request (HTTP 503) |
 | `timeoutSec` | `3600` | Paperclip run timeout. `agy --print-timeout` is derived from it |
 | `graceSec` | `15` | SIGTERM grace period |
 | `repeatFailureLimit` | `3` | After this many runs in a row fail the same way with the same config, later runs are refused without starting agy for 5 minutes, doubling up to 6 hours. `0` turns it off. Host default: `AGY_REPEAT_FAILURE_LIMIT`. See [Repeated failures](#repeated-failures) |
-| `apiPricing` | *(unset)* | Not in the form; set it in the agent's JSON config or globally. See [Cost estimates](#cost-safety-and-state-files) |
 
 Number fields accept strings such as `"30"`.
 
@@ -209,11 +202,7 @@ environment, and need a Paperclip restart:
 |---|---|
 | `AGY_AUTH_METHOD` | `account` (default) \| `gemini` |
 | `AGY_FALLBACK_TO_GEMINI_API_KEY` | `true` \| `false` (default) |
-| `AGY_LOW_COST_MODE` | `off` (default) \| `auto` \| `flex` \| `batch` |
 | `AGY_FALLBACK_MODEL` | model id |
-| `AGY_BATCH_TURN_TIMEOUT_SEC` | seconds, default `1800` |
-| `AGY_BATCH_COALESCE_MS` | milliseconds, default `2000` |
-| `AGY_FLEX_MAX_RETRIES` | count, default `5` |
 | `AGY_SWARM_MODE` | `off` (default) \| `on_demand` \| `always` |
 | `AGY_SWARM_WORKER_MODEL` | model id |
 | `AGY_SWARM_MAX_WORKERS` | positive integer |
@@ -221,13 +210,12 @@ environment, and need a Paperclip restart:
 | `AGY_COMMAND` | path to agy, for calls that have no agent config (model list, settings form, quota widget) |
 
 `~/.agy-paperclip/config.json` takes the same settings in camelCase and is re-read on
-every use, so edits apply without a restart. It also takes `mcpPassthrough` and
-`apiPricing`, which have no environment variable:
+every use, so edits apply without a restart. It also takes `mcpPassthrough`, which has
+no environment variable:
 
 ```json
 {
   "quotaFallback": true,
-  "lowCostMode": "auto",
   "swarmMode": "on_demand",
   "mcpPassthrough": true
 }
@@ -394,8 +382,7 @@ success clears the streak.
 
 On Paperclip hosts that pass a cancellation signal, stopping a run sends agy `SIGTERM`
 (process group) and `SIGKILL` after `graceSec`; on Windows it uses `taskkill /T`, then
-`/T /F`. Stopping agy closes its requests to the low-cost proxy, which cancels any
-in-flight Batch job. The run returns `errorCode: "cancelled"` and is not retried.
+`/T /F`. The run returns `errorCode: "cancelled"` and is not retried.
 
 ## Swarm
 
@@ -433,34 +420,15 @@ agent's auth method is `gemini`, or when **Fallback to Gemini API key** is enabl
   (orchestrators, Claude, GPT) map to the newest matching Gemini API family, **at the
   effort tier you asked for** (the `effort` setting or the model's own suffix) when that
   tier is live, else the highest tier.
-- **Cost estimates:** Gemini API prices vary by model and change over time, so the
-  adapter ships no price table. Add your own rates to `~/.agy-paperclip/config.json`
-  (or per agent as `apiPricing`) and key-billed runs report `costUsd` with
-  `costStatus: "estimated"`, halved for Batch and Flex:
-
-  ```json
-  {
-    "apiPricing": {
-      "gemini-4-neon": { "inputPerMTokUsd": 2.0, "outputPerMTokUsd": 12.0, "cachedInputPerMTokUsd": 0.2 }
-    }
-  }
-  ```
-
-  Keys match a model id exactly or as its longest prefix, so `gemini-4-neon` also
-  covers `gemini-4-neon-high`. Without a matching rate no cost is reported and
-  Paperclip's own rate card applies. Google-account runs never report a cost.
-- **Low-cost mode** (`flex` / `batch` / `auto`) routes key-billed calls through a local
-  loopback proxy that never escalates to Standard pricing. Batch submits every model
-  turn as its own Batch API job, and jobs can take minutes or longer, so prefer Flex for
-  interactive agents. The reported `pricingContext.serviceTier` reflects what the proxy
-  actually served (`standard` when it served nothing).
+- **Cost:** key-billed runs report `billingType: "api"` and their token usage, with no
+  `costUsd`, so Paperclip's own rate card prices them. Google-account runs report
+  `billingType: "subscription"`.
 
 State files, all safe to delete while Paperclip is stopped:
 
 | File | Purpose | Override |
 |---|---|---|
 | `~/.agy-paperclip/quota-state.json` | Shared Google-account quota snapshot and cooldowns. Delete it to clear a cooldown immediately | `AGY_QUOTA_STATE_PATH` |
-| `~/.agy-paperclip/batch-jobs.json` | Ledger of in-flight Batch API jobs (name, pid, key *hash*). Jobs whose process died are cancelled the next time a batch is sent with the same key | `AGY_BATCH_JOBS_PATH` |
 | `~/.agy-paperclip/failure-streaks.json` | Per-agent count of identical failures in a row (error signature and a config *hash*, no secrets). Delete it to let every agent run again at once | `AGY_FAILURE_STREAKS_PATH` |
 | `~/.agy-paperclip/config.json` | Global defaults (hot-reloaded). Invalid JSON is reported by **Test environment** | `AGY_GLOBAL_CONFIG_PATH` |
 | `~/.agy-paperclip/mcp-runs/<run id>/` | Run-scoped MCP config with bearer tokens. Removed when the run ends | `AGY_PAPERCLIP_STATE_DIR` |
@@ -497,7 +465,7 @@ otherwise a 15-minute cooldown is used.
 npm install
 npm run build
 npm run typecheck
-npm test                       # 179 unit tests over captured agy fixtures, no agy needed
+npm test                       # 169 unit tests over captured agy fixtures, no agy needed
 npm run verify                 # build + test
 
 node scripts/verify-loader.mjs "$PWD"   # replays Paperclip's plugin-loader, hits live agy
