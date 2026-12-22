@@ -302,11 +302,12 @@ async function writeSkill(root, name) {
   return d;
 }
 
-test("agent scope prunes links to skills removed from the company and re-points stale versions", async () => {
+test("agent scope prunes skills removed from the company and replaces stale versions", async () => {
   const dir = await tmp("agy-skill-prune-");
   try {
     const v1 = await writeSkill(path.join(dir, "v1"), "alpha");
     const v2 = await writeSkill(path.join(dir, "v2"), "alpha");
+    await fs.writeFile(path.join(v2, "NEW.md"), "only in v2");
     const gone = await writeSkill(path.join(dir, "old"), "retired");
     const skillsRootPath = path.join(dir, "root");
     const cfg = (entries) => ({
@@ -317,13 +318,14 @@ test("agent scope prunes links to skills removed from the company and re-points 
 
     await syncSkills(ctx(cfg([["co/alpha", v1], ["co/retired", gone]])), ["co/alpha", "co/retired"]);
     const home = path.join(skillsRootPath, ".agents", "skills");
-    assert.equal(normalizeSkillLinkPath(await fs.readlink(path.join(home, "retired")), home), normalizeSkillLinkPath(gone));
+    assert.deepEqual((await fs.readdir(home)).sort(), ["alpha", "retired"]);
+    assert.equal(await fs.lstat(path.join(home, "alpha", "NEW.md")).catch(() => null), null);
 
     // "retired" is no longer offered at all, and alpha moved to a new version.
     await syncSkills(ctx(cfg([["co/alpha", v2]])), ["co/alpha"]);
     const names = (await fs.readdir(home)).sort();
     assert.deepEqual(names, ["alpha"]);
-    assert.equal(normalizeSkillLinkPath(await fs.readlink(path.join(home, "alpha")), home), normalizeSkillLinkPath(v2));
+    assert.equal(await fs.readFile(path.join(home, "alpha", "NEW.md"), "utf8"), "only in v2");
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

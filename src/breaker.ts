@@ -37,6 +37,7 @@ const NOT_COUNTED_CODES = new Set([
   "agy_rate_limited",
   "agy_network_unavailable",
   "agy_print_timeout",
+  "agy_interrupted",
   REPEAT_FAILURE_ERROR_CODE,
 ]);
 

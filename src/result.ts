@@ -10,7 +10,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 
 import type { AgyAuthMode } from "./config-env.js";
-import type { AgyParsedStream } from "./parse.js";
+import type { AgyFinishedReason, AgyParsedStream } from "./parse.js";
 
 /** First non-empty trimmed line, or null (never ""), so `??` chains fall through. */
 export function firstNonEmptyLine(text: string | null | undefined): string | null {
@@ -31,7 +31,14 @@ export function describeAttemptFailure(input: {
   stderr: string;
   missingResult: boolean;
   exitCode: number | null;
+  finishedReason?: AgyFinishedReason | null;
 }): string {
+  // stderr then starts with a list of the commands agy stopped, which reads as
+  // if one of them had failed.
+  if (input.finishedReason === "print_timeout") {
+    return "agy reached its time limit (--print-timeout) before finishing; the response is partial.";
+  }
+  if (input.finishedReason === "interrupted") return "agy was interrupted before finishing.";
   return (
     input.parsedErrorMessage?.trim() ||
     firstNonEmptyLine(input.stderr) ||

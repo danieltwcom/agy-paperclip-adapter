@@ -14,7 +14,8 @@ import type {
 } from "@paperclipai/adapter-utils";
 import { asBoolean, asNumber, asString } from "@paperclipai/adapter-utils/server-utils";
 
-import { getAgyCliCapabilities } from "./cli-capabilities.js";
+import { usesAiCredits } from "./agy-settings.js";
+import { describeAgyVersionProblem, getAgyCliCapabilities } from "./cli-capabilities.js";
 import {
   AGY_ACCOUNT_SETTINGS_JSON,
   AGY_GEMINI_SETTINGS_JSON,
@@ -43,6 +44,7 @@ import {
   formatQuotaBucketName,
   probeAccountUsage,
 } from "./quota.js";
+import { resolveAgySkillRoot } from "./skills.js";
 
 
 function extractSettingsArgs(extraArgs: string[]): string[] {
@@ -165,6 +167,16 @@ export async function testEnvironment(
       message: `Found ${command}${version ? ` (version ${version})` : ""}.`,
       detail: `Synced CLI options — effort: ${caps.effortLevels.join("|")}; mode: ${caps.modes.join(", ")}`,
     });
+    const sharedSkills = resolveAgySkillRoot({ config: ctx.config, agentId: "" }).scope === "global";
+    const versionProblem = sharedSkills ? describeAgyVersionProblem(version) : null;
+    if (versionProblem) {
+      checks.push({
+        code: "agy_version_skips_linked_skills",
+        level: "warn",
+        message: versionProblem,
+        hint: "Run `agy update` on this machine, then re-test.",
+      });
+    }
     if (caps.probeError) {
       checks.push({
         code: "agy_cli_probe_failed",
@@ -333,16 +345,19 @@ export async function testEnvironment(
         const bucketState = snapshot?.buckets[bucket];
         if (bucketState) {
           if (bucketState.exhausted) {
+            const onCredits = await usesAiCredits({ extraArgs });
             const canFallback = prefs.fallbackToGeminiApiKey && hasGeminiKey;
             checks.push({
               code: "agy_account_quota_exhausted",
-              level: canFallback ? "info" : "warn",
+              level: onCredits || canFallback ? "info" : "warn",
               message:
                 `${bucketState.reason ?? `${formatQuotaBucketName(bucket)} quota is 0%`}` +
-                (canFallback
-                  ? " — Gemini API key fallback is enabled and active until reset."
-                  : "."),
-              ...(canFallback
+                (onCredits
+                  ? " — AI credits are on in agy, so runs use them until the reset."
+                  : canFallback
+                    ? " — Gemini API key fallback is enabled and active until reset."
+                    : "."),
+              ...(onCredits || canFallback
                 ? {}
                 : {
                     hint:

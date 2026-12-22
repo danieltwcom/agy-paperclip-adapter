@@ -130,8 +130,10 @@ export type { AgySkillRoot, AgySkillScope, RunSkillSync } from "./skills.js";
 export { buildAgyArgs, buildAgyStdinPayload, describeAgyArgs, resolveAgyPrintTimeoutSec } from "./args.js";
 export {
   clearCliCapabilitiesCache,
+  compareAgyVersions,
   DEFAULT_AGY_MODES,
   DEFAULT_EFFORT_LEVELS,
+  describeAgyVersionProblem,
   formatEffortLabel,
   formatModeLabel,
   getAgyCliCapabilities,
@@ -190,6 +192,7 @@ export {
   checkAccountQuotaBucket,
   classifyQuotaBucket,
   clearMemoryQuotaCache,
+  creditsMayCoverExhaustion,
   extractResetTimestampFromText,
   getAgyQuotaWindows,
   MAX_SCRAPED_RESET_MS,
@@ -263,6 +266,7 @@ export {
 export type { AgyMcpConfig, PaperclipMcpServer, RunMcpConfigLease } from "./mcp.js";
 export { createRunCanceller } from "./cancel.js";
 export type { KillOps, RunCanceller, SpawnMeta } from "./cancel.js";
-export { agyDisplayNameToModelId, defaultAgySettingsPath, detectAgyModel } from "./models.js";
+export { agyDisplayNameToModelId, detectAgyModel } from "./models.js";
+export { defaultAgySettingsPath, readAgySettingsFile, usesAiCredits } from "./agy-settings.js";
 export { probeAgyLoginStatus } from "./test-environment.js";
 export type { AgyLoginStatus } from "./test-environment.js";

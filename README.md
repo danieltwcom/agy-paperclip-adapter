@@ -157,13 +157,14 @@ release, and you can always run `agy models` yourself to see the exact ids.
 
 What agy offers depends on how it is signed in and on your Antigravity plan. This is
 what agy 1.6.0 listed on a Google AI Pro/Ultra account and on a Gemini API key in
-December 2026:
+December 2026 (Helium was added on December 18 and seen on agy 1.6.1):
 
 | Model | Ids | Google account | Gemini API key |
 |---|---|---|---|
 | Gemini 4 Neon | `gemini-4-neon-low` / `-medium` / `-high` / `-xhigh` | yes | yes |
 | Gemini 4 Carbon | `gemini-4-carbon-low` / `-medium` / `-high` | yes | yes |
 | Gemini 4 Hydrogen | `gemini-4-hydrogen-low` / `-medium` / `-high` / `-xhigh` | yes | yes |
+| Gemini Helium | `gemini-helium-low` / `-medium` / `-high` / `-xhigh` | yes | not checked |
 | Orchestrator (Neon) | `gemini-pro-orchestrator-neon` | yes | no |
 | Orchestrator (Carbon) | `gemini-pro-orchestrator` | yes | no |
 | Claude Opus 5.5 | `claude-opus-5-5-low` / `-medium` / `-high` | yes | no |
@@ -173,8 +174,9 @@ December 2026:
 | Gemini 3.1 Pro | `gemini-3.1-pro-low` / `-high` | Enterprise only | yes |
 
 - **Plans:** per [Antigravity's model docs](https://antigravity.google/docs/models),
-  Free and Plus accounts get Gemini 4 Hydrogen only; Neon, Carbon, Orchestrator and the
-  Claude models need Pro or Ultra (Claude needs a paid, non-trial Pro).
+  Free and Plus accounts get the small models only, with Helium as the default; Neon,
+  Carbon, Orchestrator and the Claude models need Pro or Ultra (Claude needs a paid,
+  non-trial Pro).
 - **Effort is part of the id.** Every listed id already ends in its effort tier, so the
   adapter drops the separate `effort` setting for them, and for both Orchestrator ids,
   which take no effort at all. `effort` only applies to `auto` and to ids without a tier
@@ -182,12 +184,11 @@ December 2026:
 - **`auto`** (the default) passes no `--model` and lets agy pick.
 - **Paid fallback:** account-only models (Orchestrator, Claude) do not exist on the API
   key, so on fallback they map to the newest matching Gemini API family at the same
-  effort tier, unless you set `fallbackModel`.
+  effort tier, unless you set `fallbackModel`. Helium maps to Hydrogen when the key does
+  not offer Helium, so a small model does not turn into the largest one on a paid key.
 
-On older Paperclip hosts that still read model profiles, the adapter also offers a
-"cheap" profile (`gemini-4-hydrogen-low`); Paperclip 2026.12 and newer no longer use
-profiles. Paperclip can also pre-fill a new agent's model from the one selected in agy's
-own settings.
+Paperclip can also pre-fill a new agent's model from the one selected in agy's own
+settings.
 
 ### Global defaults
 
@@ -237,18 +238,21 @@ review. `test/parse.test.js` asserts the flag is present so it cannot regress.
 
 Paperclip skills are delivered to agy as real skills, not as prompt text. agy has its
 own skill loader that reads `<name>/SKILL.md` with `name`/`description` frontmatter —
-the same shape Paperclip already ships — so sync is a symlink, not a transform.
+the same shape Paperclip already ships — so sync is a copy, not a transform.
 
-Which directories agy actually scans was established by probing agy 1.1.28 with
-uniquely-tokened skills and asking the model to enumerate and use them:
+What agy loads (checked on agy 1.6.1 and 1.6.2 unless noted):
 
-| Root | Scanned |
+| Skill folder | Loaded |
 |---|---|
-| `~/.gemini/config/skills/<name>/SKILL.md` | yes |
-| `<any --add-dir root>/.agents/skills/<name>/SKILL.md` | yes |
-| symlinked skill directory inside a scanned root | yes |
-| `~/.gemini/skills/<name>/SKILL.md` | **no** |
-| `<workspace>/.claude/skills`, `<workspace>/.gemini/skills` | **no** |
+| `<any --add-dir root>/.agents/skills/<name>/`, a real folder | yes |
+| the same, but a link to a folder outside every `--add-dir` root | **no**, and agy says nothing |
+| `~/.gemini/config/skills/<name>/`, a real folder or a link | yes (links on Windows need agy 1.6.2) |
+| `~/.gemini/skills/<name>/` | yes (agy 1.1.28 did not) |
+
+The second row is why the adapter copies skills. It used to link them, and since
+Paperclip keeps skills outside the workspace, agy never offered them to the model even
+though the run log said they were installed. The copies are refreshed before every run,
+so an updated skill reaches the agent on its next run.
 
 That every `--add-dir` root contributes its own `.agents/skills` tree is what makes the
 default `skillsScope: "agent"` possible: each agent gets a private skill root under
@@ -260,10 +264,10 @@ Set `skillsScope: "global"` to use agy's shared `~/.gemini/config/skills` instea
 needs no extra flag, but every agy agent on the host then sees the same skills, and
 `listSkills` returns a warning saying so.
 
-> **`~/.gemini/skills` is a trap.** The deprecated `gemini_local` lane linked Paperclip
-> skills there and agy does not read it. Skills placed in that directory are silently
-> invisible — no error, no warning, just a model that has never heard of them. This
-> adapter never targets it, and a unit test asserts no configuration can resolve to it.
+> **Clean out `~/.gemini/skills`.** The deprecated `gemini_local` lane linked Paperclip
+> skills there. Old agy versions ignored that directory, but current ones load it for
+> every agent on the host, so leftovers there are visible to all of them. This adapter
+> never writes to it, and a unit test asserts no configuration can resolve to it.
 
 Remote execution targets are not covered: the skill root is a path on the Paperclip
 host, so `execute()` logs a note and skips the extra `--add-dir` rather than pointing agy
@@ -323,11 +327,14 @@ at a directory that does not exist in the target.
 - **Failure classification:** auth, quota, rate-limit, print-timeout and transient-network
   failures get distinct error codes (`agy_auth_required`, `agy_quota_exhausted`,
   `agy_rate_limited`, `agy_print_timeout`, `agy_network_unavailable`) so Paperclip can
-  retry or escalate appropriately instead of treating every failure alike. A low AI
-  credit balance (including agy 1.6.1's "Out of AI credits") counts as quota, not auth.
-  Only agy's *own* diagnostics are inspected (stderr, non-JSON stdout lines, `error`
-  events and the result event's error). Tool output and assistant text are ignored, so
-  an agent that reads code mentioning "429" or "unauthorized" is not misclassified.
+  retry or escalate appropriately instead of treating every failure alike. When agy says
+  why a turn ended early (`finished_reason`), that decides first: a run cut off by its
+  time limit is `agy_print_timeout` even if agy exits 0, and one stopped from outside is
+  `agy_interrupted`. A low AI credit balance (including agy 1.6.1's "Out of AI credits")
+  counts as quota, not auth. Only agy's *own* diagnostics are inspected (stderr, non-JSON
+  stdout lines, `error` events and the result event's error). Tool output and assistant
+  text are ignored, so an agent that reads code mentioning "429" or "unauthorized" is not
+  misclassified.
 - **Truncated streams:** a run that never emits a result event is reported as failed
   with an explanatory message, not as a silent success, and still bills the summed
   per-step usage it reported. Its `resultJson` keeps only the last 16 KB of stdout and
@@ -375,7 +382,7 @@ success clears the streak.
   tied to a hash of the config. Deleting `~/.agy-paperclip/failure-streaks.json` clears
   every agent.
 - Quota, rate-limit, network, print-timeout and timeout failures never count, because
-  they have their own retry timing, and neither does a cancel.
+  they have their own retry timing, and neither does a cancel or an interrupted run.
 - The stored conversation is kept, so the first run after the fix resumes it.
 
 ## Cancellation
@@ -441,8 +448,15 @@ retrying into the same limit. Until that reset, later runs on the same quota buc
 `quota-state.json`; it never runs `agy usage`, so it costs nothing on a healthy
 account. Delete the file to clear it early.
 
-Quota is read with `agy usage --json` (agy 1.5.22+), falling back to the text table on
-older versions.
+**AI credits:** with **Use AI Credits** on in agy's `/config` (`useG1Credits` in its
+`settings.json`, or in a `--settings` argument), agy continues on purchased credits after
+the plan quota runs out. The adapter then keeps starting agy on the account instead of
+switching to the API key or refusing to run. If agy still refuses because the credits are
+used up too, the usual fallback and fail-fast apply for 15 minutes before credits are
+tried again.
+
+Quota is read with `agy usage --json` (agy 1.5.22+). On an older agy the quota is treated
+as unknown.
 
 A reactive cooldown uses the reset time from `agy usage` when available. A reset time
 scraped from error output is only trusted when it is in the future and within a week;
@@ -450,6 +464,10 @@ otherwise a 15-minute cooldown is used.
 
 ## Windows
 
+- With `skillsScope: "global"`, use agy 1.6.2 or newer. Skills in the shared folder are
+  linked with directory junctions, which older versions silently skip. **Test
+  environment** and the run log warn about it; `agy update` fixes it. Per-agent skills
+  (the default) are copied and work on any version.
 - Probes (`agy --version`, `--help`, `models`, `usage`) run `agy` directly and, if it is
   a `.cmd`/`.bat` shim or cannot be started directly, retry through `cmd.exe` with
   proper escaping. A failed probe shows up as a warning in **Test environment**
@@ -465,7 +483,7 @@ otherwise a 15-minute cooldown is used.
 npm install
 npm run build
 npm run typecheck
-npm test                       # 169 unit tests over captured agy fixtures, no agy needed
+npm test                       # 193 unit tests over captured agy fixtures, no agy needed
 npm run verify                 # build + test
 
 node scripts/verify-loader.mjs "$PWD"   # replays Paperclip's plugin-loader, hits live agy

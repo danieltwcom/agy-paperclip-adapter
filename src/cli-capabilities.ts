@@ -167,3 +167,42 @@ export async function getAgyCliCapabilities(
 export function clearCliCapabilitiesCache(): void {
   capabilityCache.clear();
 }
+
+function parseAgyVersion(text: string): number[] | null {
+  const match = text.match(/(\d+)\.(\d+)\.(\d+)/);
+  return match ? match.slice(1).map(Number) : null;
+}
+
+/** Negative when `a` is older than `b`, 0 when equal, null when either has no x.y.z version. */
+export function compareAgyVersions(a: string, b: string): number | null {
+  const left = parseAgyVersion(a);
+  const right = parseAgyVersion(b);
+  if (!left || !right) return null;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return left[i]! - right[i]!;
+  }
+  return 0;
+}
+
+/** First agy that follows Windows directory junctions in its own skills folder. */
+export const AGY_JUNCTION_SKILLS_VERSION = "1.6.2";
+
+/**
+ * Why this agy version will not see skills in the shared folder
+ * (`skillsScope: "global"`), or null when it will (or the version is unknown).
+ * On Windows the adapter links them there with directory junctions, which agy
+ * silently skipped before 1.6.2 according to its changelog. Per-agent skills
+ * are copied, so the version does not matter for them.
+ */
+export function describeAgyVersionProblem(
+  version: string | null,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (platform !== "win32" || !version) return null;
+  const order = compareAgyVersions(version, AGY_JUNCTION_SKILLS_VERSION);
+  if (order === null || order >= 0) return null;
+  return (
+    `agy ${version} is older than ${AGY_JUNCTION_SKILLS_VERSION}. On Windows it silently skips linked skills, and ` +
+    'skillsScope "global" installs Paperclip skills as links, so the agent does not see them.'
+  );
+}
