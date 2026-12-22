@@ -11,6 +11,7 @@ import {
   formatEffortLabel,
   formatModeLabel,
   getAgyCliCapabilities,
+  listAgyAgents,
 } from "./cli-capabilities.js";
 import {
   formatAuthModeLabel,
@@ -21,9 +22,10 @@ import {
 import { DEFAULT_AGY_MODEL, defaultAgyCommand, discoverAgyModelCatalog } from "./models.js";
 
 export async function getConfigSchema(): Promise<AdapterConfigSchema> {
-  const [catalog, caps] = await Promise.all([
+  const [catalog, caps, agents] = await Promise.all([
     discoverAgyModelCatalog({ command: defaultAgyCommand() }),
     getAgyCliCapabilities(defaultAgyCommand()),
+    listAgyAgents(defaultAgyCommand()),
   ]);
   const globalDefaults = resolveEffectiveGlobalSettings();
 
@@ -150,8 +152,12 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
       {
         key: "agyAgent",
         label: "agy agent",
-        type: "text",
-        hint: "Optional named agy agent (agy --agent). Leave blank for the default agent.",
+        type: "combobox",
+        options: [{ label: "Default agent", value: "" }, ...agents.map((name) => ({ label: name, value: name }))],
+        default: "",
+        hint:
+          "Optional custom agent (agy --agent). The list comes from `agy agents`. An agent defined in a project's " +
+          ".agents/agents folder is not listed here, but you can type its name.",
         group: "Runtime",
       },
       {
@@ -280,6 +286,17 @@ export async function getConfigSchema(): Promise<AdapterConfigSchema> {
         type: "textarea",
         hint: "Extra prompt text injected only on the first run of a new conversation.",
         group: "Prompt",
+      },
+      {
+        key: "agySettings",
+        label: "Extra agy settings (JSON)",
+        type: "textarea",
+        hint:
+          "Keys of agy's settings.json for this agent's runs only, for example " +
+          '{"orchestrator":{"planner":"Gemini 4 Neon (XHigh)"},"permissions":{"deny":["command(git push)"]}}. ' +
+          "Deny rules apply even with full access, and those saved in agy stay in force. " +
+          "Do not put secrets here: the value shows up in run details.",
+        group: "Advanced",
       },
       {
         key: "extraArgs",

@@ -21,7 +21,7 @@ Core fields:
 - fallbackModel (string, optional): explicit model id override when executing on Gemini API key (billed to the key). Leave blank to auto-resolve account-only models against the live Gemini API catalog, keeping the requested effort tier when it is available.
 - effort (string, optional): reasoning effort — options are synced live from \`agy --help\` (e.g. low, medium, high, xhigh, max). Automatically suppressed for effort-suffixed models.
 - mode (string, optional): execution mode synced live from \`agy --help\` (e.g. accept-edits, auto, plan).
-- agyAgent (string, optional): named agy agent passed as --agent
+- agyAgent (string, optional): custom agy agent passed as --agent (names: \`agy agents\`)
 - cwd (string, optional): fallback absolute working directory when no Paperclip workspace is attached
 - instructionsFilePath (string, optional): absolute path to a markdown instructions file prepended to the run prompt. On a resumed conversation it is only re-sent when the file changed.
 - promptTemplate (string, optional): overrides the default Paperclip heartbeat prompt
@@ -32,6 +32,7 @@ Core fields:
 - swarmWorkerModel (string, optional): optional model id hint passed to the swarm coordinator for spawned worker agents
 - swarmMaxWorkers (number, optional): optional soft cap on concurrent workers spawned by the swarm coordinator
 - swarmWorkspace (string, optional): "" (coordinator decides), "inherit" (shared workspace), "share" (per-worker working copy), or "branch" (isolated git clone)
+- agySettings (object | JSON string, optional): keys of agy's settings.json for this agent's runs only, e.g. {"orchestrator":{"planner":"Gemini 4 Neon (XHigh)"},"permissions":{"deny":["command(git push)"]}}. Deny rules saved in agy stay in force; modelProvider is ignored; cannot be combined with --settings in extraArgs. No secrets: the value shows up in run details
 - extraArgs (string[] | string, optional): additional agy arguments
 - env (object | string, optional): KEY=VALUE environment variables or Paperclip secret bindings
 - skillsScope (string, optional): "agent" (default) or "global"

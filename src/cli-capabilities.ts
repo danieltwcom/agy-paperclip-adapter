@@ -26,6 +26,7 @@ export const DEFAULT_AGY_MODES = ["accept-edits", "auto", "plan"] as const;
 
 const CAPABILITIES_TTL_MS = 5 * 60 * 1000;
 const capabilityCache = new Map<string, AgyCliCapabilities>();
+const agentListCache = new Map<string, { names: string[]; fetchedAt: number }>();
 
 function uniqueLowercase(items: string[]): string[] {
   const seen = new Set<string>();
@@ -166,6 +167,7 @@ export async function getAgyCliCapabilities(
 
 export function clearCliCapabilitiesCache(): void {
   capabilityCache.clear();
+  agentListCache.clear();
 }
 
 function parseAgyVersion(text: string): number[] | null {
@@ -205,4 +207,32 @@ export function describeAgyVersionProblem(
     `agy ${version} is older than ${AGY_JUNCTION_SKILLS_VERSION}. On Windows it silently skips linked skills, and ` +
     'skillsScope "global" installs Paperclip skills as links, so the agent does not see them.'
   );
+}
+
+/**
+ * Parse `agy agents`: one agent name per line, nothing at all when there are
+ * none. A line with spaces is a message, not a name.
+ */
+export function parseAgyAgentsOutput(stdout: string): string[] {
+  const names = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^\S+$/.test(line));
+  return [...new Set(names)];
+}
+
+/**
+ * The custom agents agy knows outside any workspace (from `~/.gemini/config`
+ * and plugins), for the settings form. Cached like the other CLI probes.
+ */
+export async function listAgyAgents(command: string): Promise<string[]> {
+  const cached = agentListCache.get(command);
+  if (cached && Date.now() - cached.fetchedAt < CAPABILITIES_TTL_MS) return cached.names;
+  // Listing agents never needs credentials; keep the API key out.
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.GEMINI_API_KEY;
+  const result = await safeExecFile(command, ["agents"], { env, timeout: 10_000 });
+  const names = result ? parseAgyAgentsOutput(result.stdout) : [];
+  agentListCache.set(command, { names, fetchedAt: Date.now() });
+  return names;
 }

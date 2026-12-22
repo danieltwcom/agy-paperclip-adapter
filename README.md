@@ -108,7 +108,7 @@ what it currently is.
 | `effort` | *(unset)* | `agy --effort`. Options are read live from `agy --help` (agy 1.6.0: `none`, `low`, `medium`, `high`, `xhigh`, `max`). Dropped automatically when `model` already encodes an effort tier (e.g. `gemini-4-neon-high`) or is an Orchestrator, because agy rejects `--model` + `--effort` together. See [Supported models](#supported-models) |
 | `mode` | *(unset)* | `agy --mode`, options read live from `agy --help` (e.g. `accept-edits`, `auto`, `plan`) |
 | `cwd` | *(unset)* | Fallback working directory when no workspace is attached. Created if missing |
-| `agyAgent` | *(unset)* | Named agy agent → `agy --agent` |
+| `agyAgent` | *(unset)* | Custom agy agent → `agy --agent`. The form lists what `agy agents` prints on the Paperclip host. An agent defined in a project's `.agents/agents` is not listed, but its name can be typed |
 | `sandbox` | `false` | `agy --sandbox`; off because Paperclip owns the boundary |
 | `mcpPassthrough` | `true` | Pass this run's Paperclip MCP servers to agy. See [Paperclip MCP servers](#paperclip-mcp-servers) |
 | `disableSlashCommands` | `false` | `agy --disable-slash-commands`. Lifted for a turn that starts `/swarm` |
@@ -141,6 +141,7 @@ what it currently is.
 
 | Field | Default | Notes |
 |---|---|---|
+| `agySettings` | *(unset)* | JSON object with keys of agy's `settings.json`, for this agent's runs only. See [Extra agy settings](#extra-agy-settings) |
 | `extraArgs` | `[]` | Extra agy arguments, one per line or space separated. Unterminated quotes are reported as a warning |
 | `env` | *(unset)* | `KEY=VALUE` per line, passed to the child process. Bind `GEMINI_API_KEY` here from Paperclip Secrets |
 | `timeoutSec` | `3600` | Paperclip run timeout. `agy --print-timeout` is derived from it |
@@ -148,6 +149,32 @@ what it currently is.
 | `repeatFailureLimit` | `3` | After this many runs in a row fail the same way with the same config, later runs are refused without starting agy for 5 minutes, doubling up to 6 hours. `0` turns it off. Host default: `AGY_REPEAT_FAILURE_LIMIT`. See [Repeated failures](#repeated-failures) |
 
 Number fields accept strings such as `"30"`.
+
+### Extra agy settings
+
+`agySettings` changes agy's own settings for one agent without touching the
+`settings.json` other agents share. For example, to choose the Orchestrator's planner
+and to block two commands:
+
+```json
+{
+  "orchestrator": { "planner": "Gemini 4 Neon (XHigh)" },
+  "permissions": { "deny": ["command(git push)", "command(rm -rf)"] }
+}
+```
+
+- **Deny rules** apply even though runs use `--dangerously-skip-permissions`. In agy, a
+  run's `permissions` replace the saved ones. The adapter adds your saved deny rules back,
+  but not the saved `allow` and `ask` lists. On a remote target the saved rules cannot be
+  read, so list every rule you need here.
+- **Mistakes stop the run.** If the field is not a JSON object, or `extraArgs` also has
+  `--settings`, the run fails with `agy_config_invalid` before agy starts. agy itself
+  rejects unknown keys and wrong types. **Test environment** runs the same check. agy
+  accepts a misspelled permission rule without a message, so try a new rule once.
+- `modelProvider` is ignored here. Use the authentication method field.
+- `useG1Credits` works here too, to turn AI credits on or off for one agent.
+- Do not put secrets here. The value is a command-line argument and shows up in run
+  details.
 
 ### Supported models
 
@@ -483,7 +510,7 @@ otherwise a 15-minute cooldown is used.
 npm install
 npm run build
 npm run typecheck
-npm test                       # 193 unit tests over captured agy fixtures, no agy needed
+npm test                       # 206 unit tests over captured agy fixtures, no agy needed
 npm run verify                 # build + test
 
 node scripts/verify-loader.mjs "$PWD"   # replays Paperclip's plugin-loader, hits live agy

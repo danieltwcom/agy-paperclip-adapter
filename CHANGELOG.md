@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `retryNotBefore`, without starting agy. Only the cached record is read, so healthy
   runs pay nothing. The stored conversation is kept for the run after the reset.
 
+- **Extra agy settings** (`agySettings`): agy `settings.json` keys for one agent, such as
+  the Orchestrator's planner and executor, or deny rules. They are merged with the account
+  choice, so quota fallback keeps working, and deny rules saved in agy stay in force.
+  **Test environment** has agy check them.
+- The **agy agent** field lists agy's custom agents (`agy agents`). Other names can still
+  be typed.
 - With `skillsScope: "global"` on Windows, a warning in **Test environment** and in the
   run log when agy is older than 1.6.2, which silently skips skills linked with directory
   junctions.
