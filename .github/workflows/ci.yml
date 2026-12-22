@@ -62,7 +62,9 @@ jobs:
         run: npm install --no-save @paperclipai/adapter-utils@latest
 
       - name: Show SDK version
-        run: npm ls @paperclipai/adapter-utils
+        # npm ls exits 1 when the installed version differs from the pinned dev
+        # dependency, which is the point of this job.
+        run: npm ls @paperclipai/adapter-utils || true
 
       - name: Typecheck
         run: npm run typecheck

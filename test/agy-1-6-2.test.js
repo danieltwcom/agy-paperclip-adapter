@@ -97,7 +97,8 @@ const args = process.argv.slice(2);
 if (args.includes("--version")) { process.stdout.write(${JSON.stringify(version)} + "\\n"); process.exit(0); }
 if (args.includes("--help") || args.at(-1) === "models") process.exit(0);
 if (args.includes("usage")) process.exit(1);
-const gemini = args.some((arg) => arg.includes('"modelProvider":"gemini"'));
+// The quotes arrive differently through a Windows .cmd shim, so ignore them.
+const gemini = /modelProvider\\W+gemini/.test(args.join(" "));
 fs.appendFileSync(${JSON.stringify(runLog)}, JSON.stringify({ gemini }) + "\\n");
 const result = (extra) => process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id: "conv-1", usage: { input_tokens: 10, output_tokens: 2 }, ...extra } }) + "\\n");
 const ok = () => result({ status: "SUCCESS", response: "done" });
