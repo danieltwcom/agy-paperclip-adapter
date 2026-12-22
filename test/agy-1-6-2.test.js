@@ -153,20 +153,24 @@ test("an agy older than 1.6.2 is reported on Windows only", () => {
   assert.equal(describeAgyVersionProblem(null, "win32"), null);
 });
 
-test("Test environment warns about an old agy on Windows", async () => {
+test("Test environment warns about an old agy on Windows when skills go to the shared folder", async () => {
   await withRunner({}, async ({ dir }) => {
     const command = await createFakeAgy(
       dir,
       `if (process.argv.includes("--version")) process.stdout.write("1.6.1\\n");\nprocess.exit(0);\n`,
     );
-    const { checks } = await testEnvironment({ adapterType: "agy_local", companyId: "co-1", config: { command } });
-    const check = checks.find((c) => c.code === "agy_version_skips_linked_skills");
-    if (process.platform === "win32") assert.equal(check?.level, "warn");
-    else assert.equal(check, undefined);
+    const versionCheck = async (config) =>
+      (await testEnvironment({ adapterType: "agy_local", companyId: "co-1", config: { command, ...config } })).checks.find(
+        (c) => c.code === "agy_version_skips_linked_skills",
+      );
+    const shared = await versionCheck({ skillsScope: "global" });
+    if (process.platform === "win32") assert.equal(shared?.level, "warn");
+    else assert.equal(shared, undefined);
+    assert.equal(await versionCheck({}), undefined, "per-agent skills are copied, so the version does not matter");
   });
 });
 
-test("a run logs the old-agy warning on Windows when skills are linked", async () => {
+test("a run logs the old-agy warning on Windows when skills go to the shared folder", async () => {
   await withRunner({}, async ({ run }) => {
     const old = await run({ onRun: "ok();", version: "1.6.1", config: { skillsScope: "global" } });
     assert.equal(old.result.errorMessage, null);

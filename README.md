@@ -238,18 +238,21 @@ review. `test/parse.test.js` asserts the flag is present so it cannot regress.
 
 Paperclip skills are delivered to agy as real skills, not as prompt text. agy has its
 own skill loader that reads `<name>/SKILL.md` with `name`/`description` frontmatter —
-the same shape Paperclip already ships — so sync is a symlink, not a transform.
+the same shape Paperclip already ships — so sync is a copy, not a transform.
 
-The adapter relies on these directories. The first three were established by probing agy
-1.1.28 with uniquely-tokened skills and asking the model to enumerate and use them:
+What agy loads (checked on agy 1.6.1 and 1.6.2 unless noted):
 
-| Root | Scanned |
+| Skill folder | Loaded |
 |---|---|
-| `~/.gemini/config/skills/<name>/SKILL.md` | yes |
-| `<any --add-dir root>/.agents/skills/<name>/SKILL.md` | yes |
-| symlinked skill directory inside a scanned root | yes (on Windows, agy 1.6.2 or newer) |
-| `~/.gemini/skills/<name>/SKILL.md` | yes on current agy, no on 1.1.28 |
-| `<workspace>/.claude/skills`, `<workspace>/.gemini/skills` | no on 1.1.28 |
+| `<any --add-dir root>/.agents/skills/<name>/`, a real folder | yes |
+| the same, but a link to a folder outside every `--add-dir` root | **no**, and agy says nothing |
+| `~/.gemini/config/skills/<name>/`, a real folder or a link | yes (links on Windows need agy 1.6.2) |
+| `~/.gemini/skills/<name>/` | yes (agy 1.1.28 did not) |
+
+The second row is why the adapter copies skills. It used to link them, and since
+Paperclip keeps skills outside the workspace, agy never offered them to the model even
+though the run log said they were installed. The copies are refreshed before every run,
+so an updated skill reaches the agent on its next run.
 
 That every `--add-dir` root contributes its own `.agents/skills` tree is what makes the
 default `skillsScope: "agent"` possible: each agent gets a private skill root under
@@ -328,9 +331,10 @@ at a directory that does not exist in the target.
   why a turn ended early (`finished_reason`), that decides first: a run cut off by its
   time limit is `agy_print_timeout` even if agy exits 0, and one stopped from outside is
   `agy_interrupted`. A low AI credit balance (including agy 1.6.1's "Out of AI credits")
-  counts as quota, not auth. Only agy's *own* diagnostics are inspected (stderr, non-JSON stdout lines, `error`
-  events and the result event's error). Tool output and assistant text are ignored, so
-  an agent that reads code mentioning "429" or "unauthorized" is not misclassified.
+  counts as quota, not auth. Only agy's *own* diagnostics are inspected (stderr, non-JSON
+  stdout lines, `error` events and the result event's error). Tool output and assistant
+  text are ignored, so an agent that reads code mentioning "429" or "unauthorized" is not
+  misclassified.
 - **Truncated streams:** a run that never emits a result event is reported as failed
   with an explanatory message, not as a silent success, and still bills the summed
   per-step usage it reported. Its `resultJson` keeps only the last 16 KB of stdout and
@@ -460,9 +464,10 @@ otherwise a 15-minute cooldown is used.
 
 ## Windows
 
-- **Use agy 1.6.2 or newer.** The adapter links skills with directory junctions, and
-  older versions silently skip those, so the agent never sees its Paperclip skills.
-  **Test environment** and the run log warn about it; `agy update` fixes it.
+- With `skillsScope: "global"`, use agy 1.6.2 or newer. Skills in the shared folder are
+  linked with directory junctions, which older versions silently skip. **Test
+  environment** and the run log warn about it; `agy update` fixes it. Per-agent skills
+  (the default) are copied and work on any version.
 - Probes (`agy --version`, `--help`, `models`, `usage`) run `agy` directly and, if it is
   a `.cmd`/`.bat` shim or cannot be started directly, retry through `cmd.exe` with
   proper escaping. A failed probe shows up as a warning in **Test environment**
@@ -478,7 +483,7 @@ otherwise a 15-minute cooldown is used.
 npm install
 npm run build
 npm run typecheck
-npm test                       # 188 unit tests over captured agy fixtures, no agy needed
+npm test                       # 193 unit tests over captured agy fixtures, no agy needed
 npm run verify                 # build + test
 
 node scripts/verify-loader.mjs "$PWD"   # replays Paperclip's plugin-loader, hits live agy

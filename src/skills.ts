@@ -4,13 +4,10 @@
  * agy has a first-class skill loader with the same on-disk shape as Claude Code
  * (`<name>/SKILL.md` with `name` / `description` frontmatter), so Paperclip
  * skills need no transformation — only to land in a directory agy actually
- * scans. Which directories those are was established by probing agy 1.1.28 with
- * uniquely-tokened skills and asking the model to enumerate/use them:
+ * scans. The two this adapter uses:
  *
- *   scanned      ~/.gemini/config/skills/<name>/SKILL.md
- *   scanned      <any --add-dir root>/.agents/skills/<name>/SKILL.md
- *   NOT scanned  ~/.gemini/skills/<name>/SKILL.md (current agy does scan it)
- *   NOT scanned  <workspace>/.claude/skills, <workspace>/.gemini/skills
+ *   ~/.gemini/config/skills/<name>/SKILL.md
+ *   <any --add-dir root>/.agents/skills/<name>/SKILL.md
  *
  * `~/.gemini/skills` is where the deprecated `gemini_local` lane linked
  * Paperclip's skills. agy 1.1.28 ignored it, so a skill "synced" there was
@@ -23,11 +20,16 @@
  * `--add-dir` pointed at a Paperclip-owned directory delivers skills without
  * writing into the user's repository and without a host-wide shared root.
  *
- * Symlinked skill directories resolve correctly inside a scanned root, so sync
- * links rather than copies — the agent always reads the live skill version and
- * `buildPersistentSkillSnapshot` can detect drift by comparing link targets.
- * On Windows the links are directory junctions, which agy silently skipped
- * before 1.6.2 (see describeAgyVersionProblem in cli-capabilities.ts).
+ * Under an `--add-dir` root, skills are COPIED, never linked. agy silently
+ * ignores a link there whose target lies outside every added directory, and
+ * Paperclip's skill sources always lie outside. The skill is then missing from
+ * the list agy gives the model, with no error anywhere. (Checked on agy 1.6.1
+ * and 1.6.2 by reading the request agy sends; agy 1.1.28 still followed such
+ * links.) The copy is refreshed before every run, so it stays current.
+ *
+ * agy does follow links in its own `~/.gemini/config/skills`, so the shared
+ * "global" scope still links. On Windows those links are directory junctions,
+ * which need agy 1.6.2 (see describeAgyVersionProblem in cli-capabilities.ts).
  */
 
 import fs from "node:fs/promises";
@@ -41,6 +43,7 @@ import {
   buildPersistentSkillSnapshot,
   ensurePaperclipSkillSymlink,
   isPaperclipSkillSourceMissing,
+  materializePaperclipSkillCopy,
   readInstalledSkillTargets,
   readPaperclipRuntimeSkillEntries,
   resolveLegacyPaperclipDesiredSkillNames,
@@ -91,7 +94,7 @@ function normalizeScope(value: unknown): AgySkillScope {
  * Sanitize an agent id into a single path segment.
  *
  * Agent ids are UUIDs in practice, but this is the only caller-controlled part
- * of a path the adapter creates and deletes symlinks in, so it is not left to
+ * of a path the adapter creates and deletes skills in, so it is not left to
  * trust: anything outside `[A-Za-z0-9._-]` is replaced, and `.` / `..` can
  * never survive as a whole segment.
  */
@@ -163,8 +166,8 @@ function buildSnapshot(options: {
     installedDetail:
       root.scope === "global"
         ? "Linked into agy's global skills directory."
-        : "Linked into this agent's agy skill root and passed to the run with --add-dir.",
-    missingDetail: "Not linked into an agy skills directory yet; run a skill sync.",
+        : "Copied into this agent's agy skill root and passed to the run with --add-dir.",
+    missingDetail: "Not in an agy skills directory yet; run a skill sync.",
     externalConflictDetail:
       "A different skill directory already occupies this name in agy's skills directory. Paperclip will not overwrite it.",
     externalDetail: "Installed in agy's skills directory outside Paperclip management.",
@@ -172,11 +175,40 @@ function buildSnapshot(options: {
   });
 }
 
+/** Marker file the Paperclip SDK writes into every skill folder it copies. */
+const MANAGED_COPY_MARKER = ".paperclip-materialized-skill.json";
+
+/** True for a skill folder this adapter copied, as opposed to one the operator put there. */
+async function isManagedCopy(skillDir: string): Promise<boolean> {
+  const stat = await fs.lstat(path.join(skillDir, MANAGED_COPY_MARKER)).catch(() => null);
+  return stat?.isFile() ?? false;
+}
+
+/**
+ * What is in the skills home, in the shape the SDK's snapshot expects. The SDK
+ * recognizes a managed skill by a link to its source, so a copy is reported as
+ * pointing at the source it was copied from.
+ */
+async function readInstalledSkills(
+  root: AgySkillRoot,
+  availableEntries: PaperclipSkillEntry[],
+): Promise<Map<string, InstalledSkillTarget>> {
+  const installed = await readInstalledSkillTargets(root.skillsHome);
+  if (root.scope === "global") return installed;
+  for (const entry of availableEntries) {
+    const current = installed.get(entry.runtimeName);
+    if (current?.kind === "directory" && (await isManagedCopy(path.join(root.skillsHome, entry.runtimeName)))) {
+      installed.set(entry.runtimeName, { ...current, targetPath: entry.source });
+    }
+  }
+  return installed;
+}
+
 export async function listSkills(ctx: AdapterSkillContext): Promise<AdapterSkillSnapshot> {
   const root = resolveAgySkillRoot({ config: ctx.config, agentId: ctx.agentId });
   const availableEntries = await readAvailableEntries(ctx.config);
   const desiredSkills = resolveLegacyPaperclipDesiredSkillNames(ctx.config, availableEntries);
-  const installed = await readInstalledSkillTargets(root.skillsHome);
+  const installed = await readInstalledSkills(root, availableEntries);
   return buildSnapshot({
     availableEntries,
     desiredSkills,
@@ -329,15 +361,38 @@ export function normalizeSkillLinkPath(value: string, baseDir?: string): string 
   return process.platform === "win32" ? out.toLowerCase() : out;
 }
 
-async function readLinkTarget(linkPath: string): Promise<string | null> {
-  const stat = await fs.lstat(linkPath).catch(() => null);
-  if (!stat?.isSymbolicLink()) return null;
-  const raw = await fs.readlink(linkPath).catch(() => null);
-  return raw ? normalizeSkillLinkPath(raw, path.dirname(linkPath)) : null;
-}
-
 async function removeLink(linkPath: string): Promise<void> {
   await fs.unlink(linkPath).catch(() => fs.rmdir(linkPath)).catch(() => {});
+}
+
+/** Bring this agent's copy of one skill up to date. Returns a warning, or null. */
+async function copySkill(entry: PaperclipSkillEntry, target: string): Promise<string | null> {
+  const existing = await fs.lstat(target).catch(() => null);
+  if (existing?.isSymbolicLink()) {
+    // Left by an adapter version that linked skills.
+    await removeLink(target);
+  } else if (existing && !(await isManagedCopy(target))) {
+    return `Left "${entry.runtimeName}" alone: ${target} exists and is not managed by Paperclip.`;
+  }
+  // The SDK refuses a source that is itself a link, so resolve it first. It
+  // skips the copy when the source has not changed, and locks against another
+  // run of the same agent.
+  const { skippedSymlinks } = await materializePaperclipSkillCopy(await fs.realpath(entry.source), target);
+  return skippedSymlinks.length > 0
+    ? `"${entry.runtimeName}" contains links that were not copied: ${skippedSymlinks.join(", ")}.`
+    : null;
+}
+
+/** Link one skill into agy's shared skills directory. Returns a warning, or null. */
+async function linkSkill(entry: PaperclipSkillEntry, target: string): Promise<string | null> {
+  const outcome = await ensurePaperclipSkillSymlink(entry.source, target, (src, dst) =>
+    fs.symlink(path.resolve(src), dst, process.platform === "win32" ? "junction" : "dir"),
+  );
+  if (outcome !== "skipped") return null;
+  const existing = await fs.lstat(target).catch(() => null);
+  return existing && !existing.isSymbolicLink()
+    ? `Left "${entry.runtimeName}" alone: ${target} exists and is not a Paperclip-managed link.`
+    : null;
 }
 
 export async function syncSkills(
@@ -351,50 +406,31 @@ export async function syncSkills(
 
   await fs.mkdir(root.skillsHome, { recursive: true });
 
-  // Link everything desired.
+  // Deliver everything desired.
   for (const entry of availableEntries) {
     if (!desiredSet.has(entry.key)) continue;
     if (isPaperclipSkillSourceMissing(entry)) {
-      // The version snapshot never materialized; linking would create a dangling
-      // link that agy surfaces as a broken skill rather than an absent one.
+      // The version snapshot never materialized, so there is nothing to deliver.
       warnings.push(`Skipped "${entry.runtimeName}": its skill files are not available on disk.`);
       continue;
     }
     const target = path.join(root.skillsHome, entry.runtimeName);
-    const link = (src: string, dst: string) =>
-      fs.symlink(path.resolve(src), dst, process.platform === "win32" ? "junction" : "dir");
     try {
-      // In the agent's own root every link is ours, so a link still pointing at
-      // an older (but still existing) skill version is re-pointed. The shared
-      // helper leaves such links alone, which pinned agents to stale versions.
-      if (root.scope === "agent") {
-        const current = await readLinkTarget(target);
-        if (current && current !== normalizeSkillLinkPath(entry.source)) {
-          await removeLink(target);
-        }
-      }
-      const outcome = await ensurePaperclipSkillSymlink(entry.source, target, link);
-      if (outcome === "skipped") {
-        const existing = await fs.lstat(target).catch(() => null);
-        if (existing && !existing.isSymbolicLink()) {
-          warnings.push(
-            `Left "${entry.runtimeName}" alone: ${target} exists and is not a Paperclip-managed link.`,
-          );
-        }
-      }
+      const warning = root.scope === "agent" ? await copySkill(entry, target) : await linkSkill(entry, target);
+      if (warning) warnings.push(warning);
     } catch (err) {
       warnings.push(
-        `Failed to link "${entry.runtimeName}": ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to install "${entry.runtimeName}": ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
 
-  // Remove links for skills that are no longer desired. Real directories are
-  // never touched: they belong to the operator.
+  // Remove skills that are no longer desired. Directories without the copy
+  // marker are never touched: they belong to the operator.
   //  - "agent" scope: the root is owned by this adapter for this agent alone,
-  //    so any symlink that is not a desired skill is stale, including links to
-  //    skills that were removed from the company entirely (and so no longer
-  //    appear in availableEntries).
+  //    so any managed copy or link that is not a desired skill is stale,
+  //    including skills that were removed from the company entirely (and so no
+  //    longer appear in availableEntries).
   //  - "global" scope: shared with hand-installed skills, so only links that
   //    point at a Paperclip skill source are removed.
   const installedBefore = await readInstalledSkillTargets(root.skillsHome);
@@ -407,17 +443,25 @@ export async function syncSkills(
       .map((entry) => entry.runtimeName),
   );
   for (const [runtimeName, installedEntry] of installedBefore) {
-    if (installedEntry.kind !== "symlink") continue;
     if (desiredRuntimeNames.has(runtimeName)) continue;
+    const installedPath = path.join(root.skillsHome, runtimeName);
+    if (installedEntry.kind !== "symlink") {
+      if (root.scope === "agent" && (await isManagedCopy(installedPath))) {
+        await fs.rm(installedPath, { recursive: true, force: true }).catch((err: unknown) => {
+          warnings.push(`Could not remove "${runtimeName}": ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
+      continue;
+    }
     if (root.scope === "global") {
       const target = installedEntry.targetPath
         ? normalizeSkillLinkPath(installedEntry.targetPath, root.skillsHome)
         : null;
       if (!target || !managedSources.has(target)) continue;
     }
-    await removeLink(path.join(root.skillsHome, runtimeName));
+    await removeLink(installedPath);
   }
 
-  const installed = await readInstalledSkillTargets(root.skillsHome);
+  const installed = await readInstalledSkills(root, availableEntries);
   return buildSnapshot({ availableEntries, desiredSkills, installed, root, warnings });
 }

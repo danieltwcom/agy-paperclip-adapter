@@ -183,7 +183,7 @@ test("listSkills reports desired-but-unsynced skills as missing", async (t) => {
   assert.equal(alpha.state, "missing");
 });
 
-test("syncSkills links desired skills into the agy skills home", async (t) => {
+test("syncSkills copies desired skills into the agy skills home", async (t) => {
   const tmp = await makeTempDir();
   t.after(() => fs.rm(tmp, { recursive: true, force: true }));
   const alpha = await writeSkillSource(path.join(tmp, "src"), "alpha", "Alpha skill");
@@ -200,12 +200,10 @@ test("syncSkills links desired skills into the agy skills home", async (t) => {
   );
 
   const skillsHome = path.join(rootPath, ".agents", "skills");
-  // The link must resolve to a readable SKILL.md — a dangling link is exactly
-  // the silent failure this hook exists to prevent.
-  assert.equal(
-    await fs.realpath(path.join(skillsHome, "alpha")),
-    await fs.realpath(alpha),
-  );
+  // A real folder, not a link: agy silently ignores a link that points outside
+  // the folders it was given, and Paperclip's skill sources always are outside.
+  assert.equal((await fs.lstat(path.join(skillsHome, "alpha"))).isSymbolicLink(), false);
+  assert.equal((await fs.lstat(path.join(skillsHome, "alpha", "SKILL.md"))).isSymbolicLink(), false);
   assert.match(await fs.readFile(path.join(skillsHome, "alpha", "SKILL.md"), "utf8"), /Alpha skill/);
   assert.equal(await fs.lstat(path.join(skillsHome, "beta")).catch(() => null), null);
 
@@ -214,7 +212,7 @@ test("syncSkills links desired skills into the agy skills home", async (t) => {
   assert.equal(alphaEntry.managed, true);
 });
 
-test("syncSkills removes a link it owns once the skill is no longer desired", async (t) => {
+test("syncSkills removes a copy it owns once the skill is no longer desired", async (t) => {
   const tmp = await makeTempDir();
   t.after(() => fs.rm(tmp, { recursive: true, force: true }));
   const alpha = await writeSkillSource(path.join(tmp, "src"), "alpha", "Alpha skill");
@@ -231,6 +229,102 @@ test("syncSkills removes a link it owns once the skill is no longer desired", as
 
   const skillsHome = path.join(rootPath, ".agents", "skills");
   assert.equal(await fs.lstat(path.join(skillsHome, "alpha")).catch(() => null), null);
+});
+
+/** An agent-scope sync context for skills given as { name: sourceDir }. */
+function agentCtx(rootPath, sources) {
+  const byKey = Object.fromEntries(Object.entries(sources).map(([name, dir]) => [`co/${name}`, dir]));
+  return {
+    agentId: AGENT_ID,
+    companyId: "c1",
+    adapterType: "agy_local",
+    config: skillConfig(byKey, { skillsRootPath: rootPath }),
+  };
+}
+
+test("syncSkills refreshes the copy when the skill's files change", async (t) => {
+  const tmp = await makeTempDir();
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const rootPath = path.join(tmp, "root");
+  const alpha = await writeSkillSource(path.join(tmp, "src"), "alpha", "First text");
+  await fs.mkdir(path.join(alpha, "scripts"));
+  await fs.writeFile(path.join(alpha, "scripts", "old.sh"), "echo old");
+  const copy = path.join(rootPath, ".agents", "skills", "alpha");
+
+  await syncSkills(agentCtx(rootPath, { alpha }), ["co/alpha"]);
+  assert.equal(await fs.readFile(path.join(copy, "scripts", "old.sh"), "utf8"), "echo old");
+
+  await writeSkillSource(path.join(tmp, "src"), "alpha", "Second text");
+  await fs.rm(path.join(alpha, "scripts", "old.sh"));
+  const snapshot = await syncSkills(agentCtx(rootPath, { alpha }), ["co/alpha"]);
+
+  assert.match(await fs.readFile(path.join(copy, "SKILL.md"), "utf8"), /Second text/);
+  assert.equal(await fs.lstat(path.join(copy, "scripts", "old.sh")).catch(() => null), null);
+  assert.deepEqual(snapshot.warnings, []);
+  assert.equal(snapshot.entries.find((entry) => entry.runtimeName === "alpha").state, "installed");
+});
+
+test("syncSkills replaces a link left by an older adapter version with a copy", async (t) => {
+  const tmp = await makeTempDir();
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const rootPath = path.join(tmp, "root");
+  const alpha = await writeSkillSource(path.join(tmp, "src"), "alpha", "Alpha skill");
+  const target = path.join(rootPath, ".agents", "skills", "alpha");
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.symlink(alpha, target, process.platform === "win32" ? "junction" : "dir");
+
+  const snapshot = await syncSkills(agentCtx(rootPath, { alpha }), ["co/alpha"]);
+
+  assert.equal((await fs.lstat(target)).isSymbolicLink(), false);
+  assert.match(await fs.readFile(path.join(target, "SKILL.md"), "utf8"), /Alpha skill/);
+  assert.match(await fs.readFile(path.join(alpha, "SKILL.md"), "utf8"), /Alpha skill/, "the source is untouched");
+  assert.equal(snapshot.entries.find((entry) => entry.runtimeName === "alpha").state, "installed");
+});
+
+test("syncSkills copies a skill whose source folder is itself a link", async (t) => {
+  const tmp = await makeTempDir();
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const rootPath = path.join(tmp, "root");
+  const real = await writeSkillSource(path.join(tmp, "src"), "alpha", "Alpha skill");
+  const linked = path.join(tmp, "linked-alpha");
+  await fs.symlink(real, linked, process.platform === "win32" ? "junction" : "dir");
+
+  const snapshot = await syncSkills(agentCtx(rootPath, { alpha: linked }), ["co/alpha"]);
+
+  assert.match(
+    await fs.readFile(path.join(rootPath, ".agents", "skills", "alpha", "SKILL.md"), "utf8"),
+    /Alpha skill/,
+  );
+  assert.equal(snapshot.entries.find((entry) => entry.runtimeName === "alpha").state, "installed");
+});
+
+test("syncSkills says so when a skill contains links it cannot deliver", async (t) => {
+  const tmp = await makeTempDir();
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const rootPath = path.join(tmp, "root");
+  const alpha = await writeSkillSource(path.join(tmp, "src"), "alpha", "Alpha skill");
+  const shared = await writeSkillSource(path.join(tmp, "src"), "shared", "Shared files");
+  await fs.symlink(shared, path.join(alpha, "shared"), process.platform === "win32" ? "junction" : "dir");
+
+  const { warnings } = await syncSkills(agentCtx(rootPath, { alpha }), ["co/alpha"]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /"alpha".*shared/);
+});
+
+test("global scope still links, because agy follows links in its own skills folder", async (t) => {
+  const tmp = await makeTempDir();
+  const alpha = await writeSkillSource(path.join(tmp, "src"), "alpha", "Alpha skill");
+  const ctx = { ...agentCtx("", { alpha }) };
+  ctx.config = { ...ctx.config, skillsRootPath: undefined, skillsScope: "global" };
+  const target = path.join(os.homedir(), ".gemini", "config", "skills", "alpha");
+  t.after(async () => {
+    await syncSkills(ctx, []);
+    await fs.rm(tmp, { recursive: true, force: true });
+  });
+
+  const snapshot = await syncSkills(ctx, ["co/alpha"]);
+  assert.equal((await fs.lstat(target)).isSymbolicLink(), true);
+  assert.equal(snapshot.entries.find((entry) => entry.runtimeName === "alpha").state, "installed");
 });
 
 test("syncSkills leaves an unmanaged directory in the skills home alone", async (t) => {
@@ -363,7 +457,7 @@ test("syncSkillsForRun delivers the operational skill even with an empty desired
   );
 });
 
-test("syncSkillsForRun drops a link once the run config stops asking for it", async (t) => {
+test("syncSkillsForRun drops a copy once the run config stops asking for it", async (t) => {
   const tmp = await makeTempDir();
   t.after(() => fs.rm(tmp, { recursive: true, force: true }));
   const alpha = await writeSkillSource(path.join(tmp, "src"), "alpha", "Alpha skill");

@@ -399,8 +399,9 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
   const cliCaps = executionTargetIsRemote
     ? null
     : await getAgyCliCapabilities(command, { env: { ...hostEnv, ...env } });
-  const versionProblem = cliCaps ? describeAgyVersionProblem(cliCaps.version) : null;
-  if (versionProblem && (skillsAddDir || !skillRoot.addDir)) {
+  const versionProblem =
+    cliCaps && skillRoot.scope === "global" ? describeAgyVersionProblem(cliCaps.version) : null;
+  if (versionProblem) {
     await onLog("stdout", `[paperclip] Warning: ${versionProblem} Run \`agy update\`.\n`);
     await emitEvent("agy.skills.version_warning", "warn", versionProblem);
   }

@@ -100,7 +100,7 @@ Mitigations:
 
 agy has a first-class skill loader, so Paperclip skills are delivered as skills rather
 than injected into the prompt. Paperclip's own skills already ship as `SKILL.md` with
-`name`/`description` frontmatter, which is exactly agy's format — the sync is a link,
+`name`/`description` frontmatter, which is exactly agy's format — the sync is a copy,
 not a translation.
 
 ### Which roots agy scans
@@ -113,7 +113,7 @@ the model to enumerate and use them (no assumption of Claude Code parity):
 | `~/.gemini/config/skills/<name>/` | yes | listed as `probe-cfgroot` |
 | `<workspace>/.agents/skills/<name>/` | yes | listed as `probe-wsagents` |
 | `<secondary --add-dir>/.agents/skills/<name>/` | yes | listed as `probe-adddir2` |
-| symlinked skill dir in a scanned root | yes | returned `TOKEN-SYMLINK-7788` through the link |
+| symlinked skill dir in a scanned root | yes (**no** on 1.6.1 and 1.6.2, see below) | returned `TOKEN-SYMLINK-7788` through the link |
 | `~/.gemini/skills/<name>/` | no (yes on current agy) | absent from enumeration on 1.1.28; now listed as a CLI skill folder in agy's docs |
 | `<workspace>/.gemini/skills/`, `<workspace>/.claude/skills/` | no | absent from enumeration |
 
@@ -127,8 +127,26 @@ The fifth row is the reason this feature was filed. `~/.gemini/skills` is where 
 deprecated `gemini_local` lane linked Paperclip's skills, and it still contains a
 `paperclip` symlink on hosts that ran it. agy 1.1.28 never read that directory, so those
 skills were silently absent. Current agy loads it for every agent on the host, which is
-the opposite problem: anything left there is shared. `resolveAgySkillRoot()` can never produce that path and a unit test
-asserts it.
+the opposite problem: anything left there is shared. `resolveAgySkillRoot()` can never
+produce that path and a unit test asserts it.
+
+### Links stopped working
+
+The fourth row no longer holds. Rechecked on December 22, 2026 with agy 1.6.1 and 1.6.2 on
+Linux, by pointing agy at a local stand-in for the Gemini API and reading the "Available
+skills" list in the request it sends:
+
+| Skill under an `--add-dir` root | Listed |
+|---|---|
+| real folder | yes |
+| link to a folder inside the same root | yes |
+| link to a folder outside every added root | no |
+| the same link, with the target's parent also passed as `--add-dir` | yes |
+| real folder whose `SKILL.md` is a link to a file outside | no |
+
+agy confines workspace customizations to the workspace, and drops what escapes it without
+a message. Which version started this is unknown. The same links in agy's own
+`~/.gemini/config/skills` are still followed.
 
 ### Scopes
 
@@ -148,10 +166,16 @@ would relocate the run.
 
 ### Sync semantics
 
-`syncSkills()` symlinks each desired skill into the skills home and reports through
-`buildPersistentSkillSnapshot()` (`mode: "persistent"`). Symlinks rather than copies mean
-the agent always reads the live skill version, and drift is detectable by comparing link
-targets.
+Under `agent` scope `syncSkills()` copies each desired skill into the skills home with the
+SDK's `materializePaperclipSkillCopy()`. That helper swaps a finished copy into place,
+skips the work when the source's content hash has not changed, and leaves a marker file in
+the folder, which is how the adapter tells its own copies from the operator's. The sync
+runs before every run, so an agent always starts with the current skill version. Passing
+the skill sources as further `--add-dir` roots would also make links work, but it would
+hand every agent Paperclip's own skill store as a workspace.
+
+Under `global` scope it links, because agy follows links there. Both report through
+`buildPersistentSkillSnapshot()` (`mode: "persistent"`).
 
 Three cases are handled conservatively, because the skills home may contain skills the
 operator installed by hand — especially under `global` scope:
@@ -159,13 +183,13 @@ operator installed by hand — especially under `global` scope:
 - **Unmanaged directory occupying a desired name** — left alone, reported `external`,
   and a warning is emitted. Paperclip never overwrites it.
 - **Skill whose source never materialized** (`sourceStatus: "missing"`) — skipped rather
-  than linked. A dangling link reads to agy as a *broken* skill, which is worse than an
-  absent one.
-- **Un-desiring a skill** — only symlinks whose target is a known Paperclip skill source
-  are removed. A real directory, or a symlink pointing somewhere else, is left in place.
+  than delivered broken.
+- **Un-desiring a skill** — under `agent` scope, the adapter's own copies (and links from
+  older versions) are removed. Under `global` scope, only links whose target is a known
+  Paperclip skill source are. A directory without the marker file is left in place.
 
 `requiresMaterializedRuntimeSkills` is `true`: agy scans a directory, so Paperclip must
-write the skill trees to disk before `syncSkills()` can link them.
+write the skill trees to disk before `syncSkills()` can copy them.
 
 ### Two entry points, and why `execute()` syncs too
 
@@ -342,7 +366,7 @@ Against agy 1.1.28 and Paperclip 2026.831.1, macOS arm64:
 | Workspace binding (real file write) | pass — file landed in workspace |
 | Session resume (real recall) | pass — same id, model recalled prior turn |
 | Stale-session rejection | pass — refused resume, warned, new id |
-| Skill root discovery (6 candidate roots) | pass — 3 scanned, 3 not; symlinks resolve |
+| Skill root discovery (6 candidate roots) | pass — 3 scanned, 3 not; symlinks resolved on agy 1.1.28, no longer on 1.6.x |
 | `listSkills`/`syncSkills` via loader replay | pass — `mode = persistent` |
 | Skill sync reaches the model | pass — model returned the synced skill's random token from an empty workspace |
 | Skills reach the model via `execute()` alone (heartbeat path) | pass — token returned with no prior `syncSkills()` call; the same probe answers `NO_SKILL` against the pre-fix build |

@@ -184,14 +184,15 @@ export function compareAgyVersions(a: string, b: string): number | null {
   return 0;
 }
 
-/** First agy that loads skills whose folders are linked with Windows directory junctions. */
+/** First agy that follows Windows directory junctions in its own skills folder. */
 export const AGY_JUNCTION_SKILLS_VERSION = "1.6.2";
 
 /**
- * Why this agy version will not see the Paperclip skills, or null when it will
- * (or the version is unknown). The adapter links every skill with a directory
- * junction on Windows; agy's changelog says it silently skipped those before
- * 1.6.2.
+ * Why this agy version will not see skills in the shared folder
+ * (`skillsScope: "global"`), or null when it will (or the version is unknown).
+ * On Windows the adapter links them there with directory junctions, which agy
+ * silently skipped before 1.6.2 according to its changelog. Per-agent skills
+ * are copied, so the version does not matter for them.
  */
 export function describeAgyVersionProblem(
   version: string | null,
@@ -201,7 +202,7 @@ export function describeAgyVersionProblem(
   const order = compareAgyVersions(version, AGY_JUNCTION_SKILLS_VERSION);
   if (order === null || order >= 0) return null;
   return (
-    `agy ${version} is older than ${AGY_JUNCTION_SKILLS_VERSION}. On Windows it silently skips skills linked with ` +
-    "directory junctions, which is how Paperclip skills are installed, so the agent does not see them."
+    `agy ${version} is older than ${AGY_JUNCTION_SKILLS_VERSION}. On Windows it silently skips linked skills, and ` +
+    'skillsScope "global" installs Paperclip skills as links, so the agent does not see them.'
   );
 }

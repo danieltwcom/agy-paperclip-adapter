@@ -44,6 +44,7 @@ import {
   formatQuotaBucketName,
   probeAccountUsage,
 } from "./quota.js";
+import { resolveAgySkillRoot } from "./skills.js";
 
 
 function extractSettingsArgs(extraArgs: string[]): string[] {
@@ -166,7 +167,8 @@ export async function testEnvironment(
       message: `Found ${command}${version ? ` (version ${version})` : ""}.`,
       detail: `Synced CLI options — effort: ${caps.effortLevels.join("|")}; mode: ${caps.modes.join(", ")}`,
     });
-    const versionProblem = describeAgyVersionProblem(version);
+    const sharedSkills = resolveAgySkillRoot({ config: ctx.config, agentId: "" }).scope === "global";
+    const versionProblem = sharedSkills ? describeAgyVersionProblem(version) : null;
     if (versionProblem) {
       checks.push({
         code: "agy_version_skips_linked_skills",
