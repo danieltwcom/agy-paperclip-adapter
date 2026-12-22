@@ -51,6 +51,11 @@ export interface AgyParsedStream {
   conversationId: string | null;
   /** Terminal status string from the result event, e.g. "SUCCESS". */
   status: string | null;
+  /**
+   * Why the turn ended early, straight from agy's result event. Null when it
+   * finished normally, or when agy is too old to report it.
+   */
+  finishedReason: AgyFinishedReason | null;
   /** Final assistant response text from the result event. */
   response: string | null;
   usage: UsageSummary | undefined;
@@ -81,7 +86,14 @@ export interface AgyParsedStream {
   swarm: AgySwarmSummary | null;
 }
 
+/** agy omits `finished_reason` when a turn finishes normally. */
+export type AgyFinishedReason = "print_timeout" | "interrupted" | "error";
+
 const AGY_SUCCESS_STATUS = "SUCCESS";
+
+function readFinishedReason(value: unknown): AgyFinishedReason | null {
+  return value === "print_timeout" || value === "interrupted" || value === "error" ? value : null;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -253,6 +265,7 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
   const parsed: AgyParsedStream = {
     conversationId: null,
     status: null,
+    finishedReason: null,
     response: null,
     usage: undefined,
     resultUsage: undefined,
@@ -394,6 +407,7 @@ export function parseAgyJsonl(stdout: string): AgyParsedStream {
       parsed.resultEvent = result;
       parsed.conversationId = asTrimmedString(result.conversation_id) ?? parsed.conversationId;
       parsed.status = asTrimmedString(result.status) ?? parsed.status;
+      parsed.finishedReason = readFinishedReason(result.finished_reason);
       parsed.response = typeof result.response === "string" ? result.response : parsed.response;
       parsed.numTurns = asFiniteNumber(result.num_turns) ?? parsed.numTurns;
       parsed.durationSeconds = asFiniteNumber(result.duration_seconds) ?? parsed.durationSeconds;
@@ -647,6 +661,15 @@ function matchesAny(patterns: RegExp[], ...texts: Array<string | null | undefine
 }
 
 /**
+ * True when agy itself says the turn was stopped, by its time limit or by a
+ * signal. The error text then lists the commands it stopped, and those can
+ * contain anything ("401", "rate limit"), so it says nothing about the cause.
+ */
+function wasStopped(parsed: AgyParsedStream | null | undefined): boolean {
+  return parsed?.finishedReason === "print_timeout" || parsed?.finishedReason === "interrupted";
+}
+
+/**
  * Detect that agy needs an interactive login. Paperclip surfaces this as a
  * distinct error code so the operator sees "authenticate", not "unknown crash".
  * Only stderr, agy's own diagnostics and the result error are inspected (see
@@ -657,6 +680,7 @@ export function detectAgyAuthRequired(input: {
   stderr?: string | null;
   parsed?: AgyParsedStream | null;
 }): { requiresAuth: boolean } {
+  if (wasStopped(input.parsed)) return { requiresAuth: false };
   const resultError = input.parsed?.errorMessage ?? null;
   const diagnostics = extractAgyDiagnosticText(input.stdout);
   if (matchesAny(CREDIT_PATTERNS, diagnostics, input.stderr, resultError)) {
@@ -667,12 +691,16 @@ export function detectAgyAuthRequired(input: {
   };
 }
 
-/** True when agy stopped because its own --print-timeout fired. */
+/**
+ * True when agy stopped because its own --print-timeout fired. agy's
+ * `finished_reason` decides; the text is only read when agy did not send one.
+ */
 export function isAgyPrintTimeout(input: {
   stdout?: string | null;
   stderr?: string | null;
   parsed?: AgyParsedStream | null;
 }): boolean {
+  if (input.parsed?.finishedReason) return input.parsed.finishedReason === "print_timeout";
   const resultError = input.parsed?.errorMessage ?? null;
   return matchesAny(
     PRINT_TIMEOUT_PATTERNS,
@@ -687,6 +715,7 @@ export function detectAgyQuotaExhausted(input: {
   stderr?: string | null;
   parsed?: AgyParsedStream | null;
 }): boolean {
+  if (wasStopped(input.parsed)) return false;
   const resultError = input.parsed?.errorMessage ?? null;
   return matchesAny(QUOTA_PATTERNS, extractAgyDiagnosticText(input.stdout), input.stderr, resultError);
 }

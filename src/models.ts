@@ -12,10 +12,8 @@
  */
 
 import type { AdapterModel } from "@paperclipai/adapter-utils";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 
+import { defaultAgySettingsPath, readAgySettingsFile } from "./agy-settings.js";
 import {
   DEFAULT_EFFORT_LEVELS,
   getAgyCliCapabilities,
@@ -330,16 +328,20 @@ export function pickLiveGeminiApiEquivalent(
   const ids = [...liveGeminiApiModelIds];
   const lower = requestedModel.trim().toLowerCase();
 
-  // Extract family hint from orchestrator names:
-  //   gemini-pro-orchestrator-neon  -> "neon"
-  //   gemini-pro-orchestrator-argon -> "argon"
-  //   gemini-pro-orchestrator       -> "carbon"
-  let familyHint: string | null = null;
+  // Families to look for first, in order:
+  //   gemini-pro-orchestrator-neon  -> neon
+  //   gemini-pro-orchestrator-argon -> argon
+  //   gemini-pro-orchestrator       -> carbon
+  //   gemini-helium-*               -> helium, then hydrogen. Helium is a small
+  //     model; without this it would land on the largest one, on a paid key.
+  let familyHints: string[] = [];
   const orchMatch = lower.match(/^gemini-pro-orchestrator-([a-z0-9]+)$/);
   if (orchMatch) {
-    familyHint = orchMatch[1]!;
+    familyHints = [orchMatch[1]!];
   } else if (lower === "gemini-pro-orchestrator") {
-    familyHint = "carbon";
+    familyHints = ["carbon"];
+  } else if (/^gemini-(?:[\d.]+-)?helium(?:-|$)/.test(lower)) {
+    familyHints = ["helium", "hydrogen"];
   }
 
   const sortBest = (list: string[]): string[] =>
@@ -389,7 +391,7 @@ export function pickLiveGeminiApiEquivalent(
     return sorted[0] ?? null;
   };
 
-  if (familyHint) {
+  for (const familyHint of familyHints) {
     const familyMatches = ids.filter((id) =>
       id.toLowerCase().includes(`-${familyHint}-`) || id.toLowerCase().endsWith(`-${familyHint}`),
     );
@@ -452,12 +454,6 @@ export function inferModelProvider(model: string): string {
   return "google";
 }
 
-/** agy's own user settings file (holds the model picked in the TUI). */
-export function defaultAgySettingsPath(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.AGY_SETTINGS_PATH?.trim();
-  return override || path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
-}
-
 /**
  * agy saves the model by display name with the effort in brackets, e.g.
  * "Gemini 4 Neon (XHigh)". Match it against the live model labels first, then
@@ -482,20 +478,8 @@ export async function detectAgyModel(opts?: {
   settingsPath?: string;
 }): Promise<{ model: string; provider: string; source: string; candidates?: string[] } | null> {
   const settingsPath = opts?.settingsPath ?? defaultAgySettingsPath();
-  let raw: string;
-  try {
-    raw = await fs.readFile(settingsPath, "utf8");
-  } catch {
-    return null;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  const rec = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
-  const displayName = typeof rec.model === "string" ? rec.model : "";
+  const settings = await readAgySettingsFile(settingsPath);
+  const displayName = typeof settings.model === "string" ? settings.model : "";
   const model = agyDisplayNameToModelId(displayName);
   if (!model) return null;
   const candidates = models.filter((m) => m.id !== DEFAULT_AGY_MODEL).map((m) => m.id);

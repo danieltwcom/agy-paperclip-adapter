@@ -9,13 +9,13 @@
  *
  *   scanned      ~/.gemini/config/skills/<name>/SKILL.md
  *   scanned      <any --add-dir root>/.agents/skills/<name>/SKILL.md
- *   NOT scanned  ~/.gemini/skills/<name>/SKILL.md
+ *   NOT scanned  ~/.gemini/skills/<name>/SKILL.md (current agy does scan it)
  *   NOT scanned  <workspace>/.claude/skills, <workspace>/.gemini/skills
  *
- * The third line is the important one: `~/.gemini/skills` is where the
- * deprecated `gemini_local` lane linked Paperclip's skills, and agy ignores it
- * entirely. A skill "synced" there is silently invisible, which is the exact
- * failure this module exists to prevent — so nothing here may ever target it.
+ * `~/.gemini/skills` is where the deprecated `gemini_local` lane linked
+ * Paperclip's skills. agy 1.1.28 ignored it, so a skill "synced" there was
+ * silently invisible; current agy loads it for every agent on the host. Either
+ * way it is wrong for per-agent skills, so nothing here may ever target it.
  *
  * That `--add-dir` roots each contribute their own `.agents/skills` is what
  * makes per-agent isolation possible: the adapter already passes
@@ -26,6 +26,8 @@
  * Symlinked skill directories resolve correctly inside a scanned root, so sync
  * links rather than copies — the agent always reads the live skill version and
  * `buildPersistentSkillSnapshot` can detect drift by comparing link targets.
+ * On Windows the links are directory junctions, which agy silently skipped
+ * before 1.6.2 (see describeAgyVersionProblem in cli-capabilities.ts).
  */
 
 import fs from "node:fs/promises";

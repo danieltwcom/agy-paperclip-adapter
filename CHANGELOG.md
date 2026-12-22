@@ -30,8 +30,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `retryNotBefore`, without starting agy. Only the cached record is read, so healthy
   runs pay nothing. The stored conversation is kept for the run after the reset.
 
+- A warning in **Test environment** and in the run log when agy is older than 1.6.2 on
+  Windows. Those versions silently skip skills linked with directory junctions, which is
+  how the adapter links them, so agents ran without their Paperclip skills.
+
 ### Fixed
 
+- agy's **Use AI Credits** setting (`useG1Credits`) is honoured. With it on, a used-up
+  plan quota no longer sends runs to the paid Gemini API key or refuses to start agy.
+  When the credits are used up too, fallback and fail-fast apply as before.
+- agy's `finished_reason` decides how a run that ended early is reported. A timeout whose
+  stopped command contained "401" was reported as a missing sign-in, and one containing
+  "429" could be retried on the paid API key. A partial answer after a timeout is now a
+  failure (`agy_print_timeout`) even when agy exits 0, and an interrupted run gets
+  `agy_interrupted`.
+- Gemini Helium maps to Hydrogen on an API key that does not offer Helium, instead of to
+  Neon, the largest model.
+- The model selected in agy is detected when its `settings.json` has a byte order mark.
+- README: removed the "cheap" profile and the text-table quota fallback, which no longer
+  exist, and corrected what it says about `~/.gemini/skills` (current agy loads it).
 - agy 1.6.1's "Out of AI credits" is classified as quota exhaustion, so the run gets a
   retry time instead of failing generically.
 

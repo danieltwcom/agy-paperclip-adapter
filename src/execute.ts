@@ -33,8 +33,9 @@ import type {
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { usesAiCredits } from "./agy-settings.js";
 import { buildAgyArgs, buildAgyStdinPayload, describeAgyArgs } from "./args.js";
-import { getAgyCliCapabilities } from "./cli-capabilities.js";
+import { describeAgyVersionProblem, getAgyCliCapabilities } from "./cli-capabilities.js";
 import {
   applyConfiguredEnv,
   hasSettingsArg,
@@ -94,6 +95,7 @@ import {
 import {
   checkAccountQuotaBucket,
   classifyQuotaBucket,
+  creditsMayCoverExhaustion,
   DEFAULT_REACTIVE_COOLDOWN_MS,
   formatQuotaBucketName,
   peekExhaustedQuotaBucket,
@@ -397,6 +399,11 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
   const cliCaps = executionTargetIsRemote
     ? null
     : await getAgyCliCapabilities(command, { env: { ...hostEnv, ...env } });
+  const versionProblem = cliCaps ? describeAgyVersionProblem(cliCaps.version) : null;
+  if (versionProblem && (skillsAddDir || !skillRoot.addDir)) {
+    await onLog("stdout", `[paperclip] Warning: ${versionProblem} Run \`agy update\`.\n`);
+    await emitEvent("agy.skills.version_warning", "warn", versionProblem);
+  }
 
   let cachedCatalog: AgyModelCatalog | null = null;
   const getLiveCatalog = async (): Promise<AgyModelCatalog | null> => {
@@ -414,13 +421,26 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
   let initialAuthMode: AgyAuthMode = prefs.authMethod;
   let proactiveFallbackReason: string | null = null;
 
+  // With "Use AI Credits" on, agy keeps going on purchased credits after the
+  // plan quota is used up, so an empty plan is no reason to skip the account.
+  const creditsEnabled =
+    prefs.authMethod === "account" && !executionTargetIsRemote && (await usesAiCredits({ extraArgs }));
+  const noteCreditsRun = async (reason: string | null): Promise<void> => {
+    await onLog(
+      "stdout",
+      `[paperclip] ${reason ?? "Google account quota is exhausted"}; AI credits are on in agy, so this run uses them.\n`,
+    );
+  };
+
   if (fallbackAllowed && !executionTargetIsRemote) {
     const quotaState = await checkAccountQuotaBucket({
       bucket: quotaBucket,
       command,
       env: { ...process.env, ...env },
     });
-    if (quotaState?.exhausted) {
+    if (quotaState?.exhausted && creditsEnabled && creditsMayCoverExhaustion(quotaState)) {
+      await noteCreditsRun(quotaState.reason);
+    } else if (quotaState?.exhausted) {
       initialAuthMode = "gemini";
       proactiveFallbackReason = quotaState.reason ?? "Google account quota is exhausted";
     }
@@ -501,7 +521,9 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
   // (no `agy usage` probe), so this adds nothing to a healthy run.
   if (initialAuthMode === "account" && !fallbackAllowed && !executionTargetIsRemote) {
     const knownExhausted = await peekExhaustedQuotaBucket({ bucket: quotaBucket }).catch(() => null);
-    if (knownExhausted) {
+    if (knownExhausted && creditsEnabled && creditsMayCoverExhaustion(knownExhausted)) {
+      await noteCreditsRun(knownExhausted.reason);
+    } else if (knownExhausted) {
       const retryNotBefore =
         knownExhausted.resetAt ?? new Date(knownExhausted.checkedAt + DEFAULT_REACTIVE_COOLDOWN_MS).toISOString();
       const reason = knownExhausted.reason ?? `${formatQuotaBucketName(quotaBucket)} quota is exhausted`;
@@ -834,7 +856,9 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
     const exitFailed = (attempt.proc.exitCode ?? 0) !== 0;
     const statusFailed = attempt.parsed.status !== null && attempt.parsed.status !== "SUCCESS";
     const missingResult = attempt.parsed.resultEvent === null;
-    return exitFailed || statusFailed || missingResult;
+    // With stream-json input agy can exit 0 after a turn that ended early.
+    const endedEarly = attempt.parsed.finishedReason !== null;
+    return exitFailed || statusFailed || missingResult || endedEarly;
   };
 
   const toResult = (
@@ -887,7 +911,9 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       parsed,
     });
     const printTimedOut = isAgyPrintTimeout({ stdout: proc.stdout, stderr: proc.stderr, parsed });
-    const networkUnavailable = !printTimedOut && isAgyTransientNetworkError(proc.stdout, proc.stderr);
+    const interrupted = parsed.finishedReason === "interrupted";
+    const networkUnavailable =
+      !printTimedOut && !interrupted && isAgyTransientNetworkError(proc.stdout, proc.stderr);
 
     const resolvedModel =
       attempt.model && attempt.model !== DEFAULT_AGY_MODEL ? attempt.model : null;
@@ -932,6 +958,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       if (rateLimited) return "agy_rate_limited";
       if (quotaExhausted) return "agy_quota_exhausted";
       if (printTimedOut) return "agy_print_timeout";
+      if (interrupted) return "agy_interrupted";
       if (networkUnavailable) return "agy_network_unavailable";
       return null;
     };
@@ -1000,6 +1027,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
           stderr: proc.stderr,
           missingResult,
           exitCode: proc.exitCode,
+          finishedReason: parsed.finishedReason,
         })
       : null;
 
@@ -1159,6 +1187,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
           env: { ...process.env, ...env },
           stdout: latest.proc.stdout,
           stderr: latest.proc.stderr,
+          creditsEnabled,
         });
     if (recorded.rateLimited) {
       // Google sends the same 429 for a short rate limit and an empty bucket.

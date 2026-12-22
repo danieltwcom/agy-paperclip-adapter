@@ -114,7 +114,7 @@ the model to enumerate and use them (no assumption of Claude Code parity):
 | `<workspace>/.agents/skills/<name>/` | yes | listed as `probe-wsagents` |
 | `<secondary --add-dir>/.agents/skills/<name>/` | yes | listed as `probe-adddir2` |
 | symlinked skill dir in a scanned root | yes | returned `TOKEN-SYMLINK-7788` through the link |
-| `~/.gemini/skills/<name>/` | no | absent from enumeration |
+| `~/.gemini/skills/<name>/` | no (yes on current agy) | absent from enumeration on 1.1.28; now listed as a CLI skill folder in agy's docs |
 | `<workspace>/.gemini/skills/`, `<workspace>/.claude/skills/` | no | absent from enumeration |
 
 The third row is the design unlock. Because *every* `--add-dir` root contributes its own
@@ -125,8 +125,9 @@ workspace binding.
 
 The fifth row is the reason this feature was filed. `~/.gemini/skills` is where the
 deprecated `gemini_local` lane linked Paperclip's skills, and it still contains a
-`paperclip` symlink on hosts that ran it. agy never reads that directory, so those skills
-were silently absent. `resolveAgySkillRoot()` can never produce that path and a unit test
+`paperclip` symlink on hosts that ran it. agy 1.1.28 never read that directory, so those
+skills were silently absent. Current agy loads it for every agent on the host, which is
+the opposite problem: anything left there is shared. `resolveAgySkillRoot()` can never produce that path and a unit test
 asserts it.
 
 ### Scopes

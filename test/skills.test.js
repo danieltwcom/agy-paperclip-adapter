@@ -78,7 +78,7 @@ test("global scope targets agy's config skills dir and needs no --add-dir", () =
   assert.equal(root.addDir, null);
 });
 
-test("never resolves to ~/.gemini/skills, which agy does not scan", () => {
+test("never resolves to ~/.gemini/skills, which is shared by every agent on the host", () => {
   const dead = path.join("/home/u", ".gemini", "skills");
   for (const config of [{}, { skillsScope: "global" }, { skillsScope: "GLOBAL" }]) {
     const root = resolveAgySkillRoot({ config, agentId: AGENT_ID, homeDir: "/home/u" });

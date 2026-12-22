@@ -41,6 +41,11 @@ export interface AgyBucketQuotaState {
   resetAt: string | null;
   reason: string | null;
   checkedAt: number;
+  /**
+   * Set when a run that was allowed to use AI credits was still refused. Until
+   * then the account is treated as empty even with credits turned on.
+   */
+  creditsEmptyUntil?: string | null;
 }
 
 export interface AgyQuotaSnapshot {
@@ -327,6 +332,16 @@ export function isBucketStateFresh(
   return now - state.checkedAt < healthyTtlMs;
 }
 
+/**
+ * Whether an account with AI credits turned on is worth trying although its
+ * plan quota is used up. False only for a while after agy refused a run with
+ * credits on: the balance was empty then, but it can be topped up at any time.
+ */
+export function creditsMayCoverExhaustion(state: AgyBucketQuotaState, now = Date.now()): boolean {
+  const emptyUntil = state.creditsEmptyUntil ? Date.parse(state.creditsEmptyUntil) : Number.NaN;
+  return !(Number.isFinite(emptyUntil) && now < emptyUntil);
+}
+
 async function readSnapshotFromDisk(stateFilePath: string): Promise<AgyQuotaSnapshot | null> {
   try {
     const raw = await fs.readFile(stateFilePath, "utf8");
@@ -591,6 +606,8 @@ export async function recordRuntimeQuotaExhaustion(opts: {
   env?: NodeJS.ProcessEnv;
   stdout?: string | null;
   stderr?: string | null;
+  /** The run could use AI credits, so its failure means those are used up too. */
+  creditsEnabled?: boolean;
   stateFilePath?: string;
   now?: number;
   probeFn?: () => Promise<AgyQuotaSnapshot | null>;
@@ -646,6 +663,9 @@ export async function recordRuntimeQuotaExhaustion(opts: {
         : `${formatQuotaBucketName(opts.bucket)} hit quota limit during run` +
           (resetAt ? ` (cooldown until ${resetAt})` : ""),
     checkedAt: now,
+    ...(opts.creditsEnabled
+      ? { creditsEmptyUntil: new Date(now + DEFAULT_REACTIVE_COOLDOWN_MS).toISOString() }
+      : {}),
   };
 
   const existingDisk = await readSnapshotFromDisk(stateFilePath);
