@@ -33,11 +33,12 @@ import type {
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { usesAiCredits } from "./agy-settings.js";
+import { mergeAgySettings, parseAgySettings, readAgySettingsFile, usesAiCredits } from "./agy-settings.js";
 import { buildAgyArgs, buildAgyStdinPayload, describeAgyArgs } from "./args.js";
 import { describeAgyVersionProblem, getAgyCliCapabilities } from "./cli-capabilities.js";
 import {
   applyConfiguredEnv,
+  describeAgySettingsProblem,
   hasSettingsArg,
   parseExtraArgsWithWarnings,
   resolveApiFallbackModel,
@@ -218,6 +219,27 @@ async function refuseRepeatedFailure(
   };
 }
 
+/** The result for a run whose agent settings cannot be used. agy is not started. */
+async function refuseInvalidConfig(ctx: AdapterExecutionContext, message: string): Promise<AdapterExecutionResult> {
+  await ctx.onLog("stdout", `[paperclip] Not started: ${message}\n`);
+  // Keep the stored conversation so the run after the fix resumes it.
+  const storedParams = sessionCodec.deserialize(ctx.runtime.sessionParams ?? ctx.runtime.sessionId);
+  const storedId = storedParams ? asString(storedParams.conversationId, "") : "";
+  return {
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    errorMessage: message,
+    errorCode: "agy_config_invalid",
+    usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 },
+    usageBasis: "per_run",
+    sessionId: storedId || null,
+    sessionParams: storedParams,
+    sessionDisplayId: storedId || null,
+    resultJson: { skipped: "config_invalid" },
+  };
+}
+
 async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Promise<AdapterExecutionResult> {
   const { runId, agent, runtime, config, context, onLog, onMeta } = ctx;
 
@@ -259,6 +281,21 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
 
   for (const warning of extraArgsParse.warnings) {
     await onLog("stdout", `[paperclip] Warning: ${warning}\n`);
+  }
+
+  // ── Extra agy settings ────────────────────────────────────────────────────
+  const agySettingsParse = parseAgySettings(config.agySettings);
+  const agySettingsProblem = describeAgySettingsProblem(agySettingsParse, extraArgs);
+  if (agySettingsProblem) return refuseInvalidConfig(ctx, agySettingsProblem);
+  const { modelProvider: ignoredProvider, ...agySettings } = mergeAgySettings(
+    agySettingsParse.settings,
+    executionTargetIsRemote ? {} : await readAgySettingsFile(),
+  );
+  if (ignoredProvider !== undefined) {
+    await onLog(
+      "stdout",
+      '[paperclip] "modelProvider" in the extra agy settings is ignored; use the Authentication method field.\n',
+    );
   }
 
   // ── Workspace resolution ──────────────────────────────────────────────────
@@ -425,7 +462,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
   // With "Use AI Credits" on, agy keeps going on purchased credits after the
   // plan quota is used up, so an empty plan is no reason to skip the account.
   const creditsEnabled =
-    prefs.authMethod === "account" && !executionTargetIsRemote && (await usesAiCredits({ extraArgs }));
+    prefs.authMethod === "account" && !executionTargetIsRemote && (await usesAiCredits({ extraArgs, agySettings }));
   const noteCreditsRun = async (reason: string | null): Promise<void> => {
     await onLog(
       "stdout",
@@ -737,6 +774,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         mcpAddDir,
         useStdin: true,
         authMode: attemptAuthMode,
+        agySettings,
       }),
       ...(disableSlashCommands && !effectiveDisableSlashCommands
         ? ["Suppressed --disable-slash-commands for this turn so agy expands /swarm."]
@@ -760,6 +798,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
       agyAgent,
       timeoutSec,
       authMode: attemptAuthMode,
+      agySettings,
       extraArgs,
       useStdin: true,
     });

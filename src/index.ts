@@ -137,6 +137,8 @@ export {
   formatEffortLabel,
   formatModeLabel,
   getAgyCliCapabilities,
+  listAgyAgents,
+  parseAgyAgentsOutput,
   parseAgyHelpOutput,
   stripEffortSuffix,
 } from "./cli-capabilities.js";
@@ -164,6 +166,7 @@ export {
   AGY_ACCOUNT_SETTINGS_JSON,
   AGY_GEMINI_SETTINGS_JSON,
   applyConfiguredEnv,
+  buildSettingsJson,
   hasSettingsArg,
   isAccountOnlyModel,
   isApiFallbackDisabled,
@@ -267,6 +270,12 @@ export type { AgyMcpConfig, PaperclipMcpServer, RunMcpConfigLease } from "./mcp.
 export { createRunCanceller } from "./cancel.js";
 export type { KillOps, RunCanceller, SpawnMeta } from "./cancel.js";
 export { agyDisplayNameToModelId, detectAgyModel } from "./models.js";
-export { defaultAgySettingsPath, readAgySettingsFile, usesAiCredits } from "./agy-settings.js";
+export {
+  defaultAgySettingsPath,
+  mergeAgySettings,
+  parseAgySettings,
+  readAgySettingsFile,
+  usesAiCredits,
+} from "./agy-settings.js";
 export { probeAgyLoginStatus } from "./test-environment.js";
 export type { AgyLoginStatus } from "./test-environment.js";

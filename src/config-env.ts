@@ -36,6 +36,16 @@ export type AgyModelProvider = "" | "account" | "gemini";
 export const AGY_GEMINI_SETTINGS_JSON = '{"modelProvider":"gemini"}';
 export const AGY_ACCOUNT_SETTINGS_JSON = '{"modelProvider":""}';
 
+/**
+ * The `--settings` value for one run: the account choice plus the agent's extra
+ * settings. The account choice always wins, so extra settings can never move a
+ * run onto a paid API key.
+ */
+export function buildSettingsJson(authMode: AgyAuthMode, agySettings: Record<string, unknown> = {}): string {
+  const { modelProvider: _ignored, ...extra } = agySettings;
+  return JSON.stringify({ modelProvider: authMode === "gemini" ? "gemini" : "", ...extra });
+}
+
 const DEFAULT_FALLBACK_MODEL_FOR_UNSUPPORTED = "gemini-4-neon-xhigh";
 
 export interface AgyResolvedAgentPreferences {
@@ -148,6 +158,18 @@ export function resolveEffectiveAgentPreferences(
  */
 export function hasSettingsArg(args: string[]): boolean {
   return args.some((arg) => arg === "--settings" || arg.startsWith("--settings="));
+}
+
+/** Why the agent's extra agy settings cannot be used, or null when they can. */
+export function describeAgySettingsProblem(
+  parsed: { settings: Record<string, unknown>; error: string | null },
+  extraArgs: string[],
+): string | null {
+  if (parsed.error) return `Extra agy settings are ${parsed.error}`;
+  if (Object.keys(parsed.settings).length > 0 && hasSettingsArg(extraArgs)) {
+    return "Extra agy settings and a --settings extra argument are both set. Keep one of them.";
+  }
+  return null;
 }
 
 /**

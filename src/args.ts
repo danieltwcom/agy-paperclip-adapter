@@ -13,8 +13,7 @@ import path from "node:path";
 
 import { DEFAULT_AGY_MODES, DEFAULT_EFFORT_LEVELS } from "./cli-capabilities.js";
 import {
-  AGY_ACCOUNT_SETTINGS_JSON,
-  AGY_GEMINI_SETTINGS_JSON,
+  buildSettingsJson,
   hasSettingsArg,
   type AgyAuthMode,
   type AgyModelProvider,
@@ -58,6 +57,8 @@ export interface BuildAgyArgsInput {
   authMode?: AgyAuthMode;
   /** Legacy alias for authMode when callers only specify modelProvider. */
   modelProvider?: AgyModelProvider;
+  /** Extra agy settings for this run, sent together with the auth mode in --settings. */
+  agySettings?: Record<string, unknown>;
   extraArgs: string[];
   /** When true, deliver prompt on stdin as stream-json instead of --print argv. */
   useStdin?: boolean;
@@ -168,12 +169,8 @@ export function buildAgyArgs(input: BuildAgyArgsInput): string[] {
       : input.modelProvider === "account"
         ? "account"
         : null);
-  if (!hasSettingsArg(input.extraArgs)) {
-    if (effectiveAuthMode === "gemini") {
-      args.push("--settings", AGY_GEMINI_SETTINGS_JSON);
-    } else if (effectiveAuthMode === "account") {
-      args.push("--settings", AGY_ACCOUNT_SETTINGS_JSON);
-    }
+  if (effectiveAuthMode && !hasSettingsArg(input.extraArgs)) {
+    args.push("--settings", buildSettingsJson(effectiveAuthMode, input.agySettings));
   }
 
   if (input.extraArgs.length > 0) args.push(...input.extraArgs);
@@ -189,7 +186,7 @@ export function buildAgyArgs(input: BuildAgyArgsInput): string[] {
 /** Operator-facing notes explaining the non-obvious flags. */
 export function describeAgyArgs(
   input: Pick<BuildAgyArgsInput, "cwd" | "sandbox" | "timeoutSec"> &
-    Partial<Pick<BuildAgyArgsInput, "skillsAddDir" | "mcpAddDir" | "useStdin" | "authMode" | "modelProvider">>,
+    Partial<Pick<BuildAgyArgsInput, "skillsAddDir" | "mcpAddDir" | "useStdin" | "authMode" | "modelProvider" | "agySettings">>,
 ): string[] {
   const notes = [
     input.useStdin
@@ -230,12 +227,14 @@ export function describeAgyArgs(
         : null);
   if (effectiveAuthMode === "gemini") {
     notes.push(
-      `Added --settings '${AGY_GEMINI_SETTINGS_JSON}' so agy uses the Google AI Studio API via GEMINI_API_KEY.`,
+      `Added --settings '${buildSettingsJson("gemini")}' so agy uses the Google AI Studio API via GEMINI_API_KEY.`,
     );
   } else if (effectiveAuthMode === "account") {
     notes.push(
-      `Added --settings '${AGY_ACCOUNT_SETTINGS_JSON}' so agy uses the local Google account plan.`,
+      `Added --settings '${buildSettingsJson("account")}' so agy uses the local Google account plan.`,
     );
   }
+  const extraKeys = Object.keys(input.agySettings ?? {});
+  if (extraKeys.length > 0) notes.push(`Added this agent's extra agy settings to --settings: ${extraKeys.join(", ")}.`);
   return notes;
 }

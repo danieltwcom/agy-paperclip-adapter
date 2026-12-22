@@ -14,12 +14,14 @@ import type {
 } from "@paperclipai/adapter-utils";
 import { asBoolean, asNumber, asString } from "@paperclipai/adapter-utils/server-utils";
 
-import { usesAiCredits } from "./agy-settings.js";
+import { mergeAgySettings, parseAgySettings, readAgySettingsFile, usesAiCredits } from "./agy-settings.js";
 import { describeAgyVersionProblem, getAgyCliCapabilities } from "./cli-capabilities.js";
 import {
   AGY_ACCOUNT_SETTINGS_JSON,
   AGY_GEMINI_SETTINGS_JSON,
   applyConfiguredEnv,
+  buildSettingsJson,
+  describeAgySettingsProblem,
   parseExtraArgsWithWarnings,
   resolveApiFallbackModel,
   resolveEffectiveAgentPreferences,
@@ -114,6 +116,11 @@ export async function testEnvironment(
   const timeoutSec = asNumber(ctx.config.timeoutSec, 3600);
   const extraArgsParse = parseExtraArgsWithWarnings(ctx.config.extraArgs);
   const extraArgs = extraArgsParse.args;
+  const agySettingsParse = parseAgySettings(ctx.config.agySettings);
+  const { modelProvider: ignoredProvider, ...agySettings } = mergeAgySettings(
+    agySettingsParse.settings,
+    await readAgySettingsFile(),
+  );
   const configuredEnv: Record<string, string> = {};
   applyConfiguredEnv(configuredEnv, ctx.config);
   const probeEnv: NodeJS.ProcessEnv = { ...process.env, ...configuredEnv };
@@ -155,6 +162,25 @@ export async function testEnvironment(
     });
   }
 
+  const agySettingsProblem = describeAgySettingsProblem(agySettingsParse, extraArgs);
+  if (agySettingsProblem) {
+    checks.push({
+      code: "agy_extra_settings_invalid",
+      level: "error",
+      message: agySettingsProblem,
+      hint: 'Use a JSON object with keys of agy\'s settings.json, for example {"verbosity":"low"}.',
+    });
+  }
+
+  if (ignoredProvider !== undefined) {
+    checks.push({
+      code: "agy_extra_settings_ignored",
+      level: "warn",
+      message: '"modelProvider" in the extra agy settings is ignored.',
+      hint: "Use the Authentication method field instead.",
+    });
+  }
+
   let versionOk = false;
   try {
     const { stdout } = await execAgyFile(command, ["--version"], { timeout: 20_000 });
@@ -193,6 +219,32 @@ export async function testEnvironment(
       detail: describeError(err),
       hint: AGY_INSTALL_HINT,
     });
+  }
+
+  const extraSettingsKeys = Object.keys(agySettings);
+  if (versionOk && !agySettingsProblem && extraSettingsKeys.length > 0) {
+    // agy checks every key and value of --settings before it does anything, so
+    // the cheapest offline command is enough to validate them.
+    try {
+      await execAgyFile(command, ["--settings", buildSettingsJson(prefs.authMethod, agySettings), "agents"], {
+        env: probeEnv,
+        timeout: 20_000,
+      });
+      checks.push({
+        code: "agy_extra_settings_ok",
+        level: "info",
+        message: `agy accepts the extra settings: ${extraSettingsKeys.join(", ")}.`,
+      });
+    } catch (err) {
+      const stderr = (err as { stderr?: unknown }).stderr;
+      checks.push({
+        code: "agy_extra_settings_invalid",
+        level: "error",
+        message: "agy rejects the extra agy settings.",
+        detail: (typeof stderr === "string" && stderr.trim()) || describeError(err),
+        hint: "Fix Extra agy settings; runs fail with the same message until then.",
+      });
+    }
   }
 
   if (versionOk) {
@@ -345,7 +397,7 @@ export async function testEnvironment(
         const bucketState = snapshot?.buckets[bucket];
         if (bucketState) {
           if (bucketState.exhausted) {
-            const onCredits = await usesAiCredits({ extraArgs });
+            const onCredits = await usesAiCredits({ extraArgs, agySettings });
             const canFallback = prefs.fallbackToGeminiApiKey && hasGeminiKey;
             checks.push({
               code: "agy_account_quota_exhausted",
