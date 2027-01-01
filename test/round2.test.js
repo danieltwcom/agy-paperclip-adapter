@@ -547,7 +547,69 @@ setInterval(() => {}, 1000);
     assert.equal(result.errorMessage, "Cancelled by operator");
     assert.equal(result.timedOut, false);
     assert.equal((await fs.readFile(runsPath, "utf8")).length, 1, "no retry after a cancel");
+    // Without this receipt Paperclip answers 409 to the request that stopped the run,
+    // so an agent that hands its task to a reviewer loses the handover.
+    const receipt = result.resultJson.executionCancellation;
+    assert.equal(receipt?.state, "acknowledged");
+    assert.equal(typeof receipt.forced, "boolean");
+    assert.ok(!Number.isNaN(Date.parse(receipt.acknowledgedAt)));
   });
+});
+
+function stopHarness({ aliveFor, graceSec = 1, platform = "linux" }) {
+  const controller = new AbortController();
+  const checked = [];
+  const calls = [];
+  const canceller = createRunCanceller({
+    signal: controller.signal,
+    graceSec,
+    ops: {
+      platform,
+      kill: (pid, signal) => calls.push([pid, signal]),
+      taskkill: (pid, force) => calls.push([pid, force]),
+      isAlive: (target) => {
+        checked.push(target);
+        return aliveFor(calls);
+      },
+    },
+  });
+  return { controller, canceller, checked, calls };
+}
+
+test("confirmStopped acknowledges a stop only once the process is gone", async () => {
+  let polls = 0;
+  const { controller, canceller, checked } = stopHarness({ aliveFor: () => (polls += 1) < 4 });
+  await canceller.onSpawn({ pid: 100, processGroupId: 100, startedAt: "now" });
+  assert.equal(await canceller.confirmStopped(), null, "nothing was stopped yet");
+  controller.abort();
+  canceller.clearProcess();
+  const receipt = await canceller.confirmStopped();
+  assert.equal(receipt.state, "acknowledged");
+  assert.equal(receipt.forced, false);
+  assert.deepEqual(checked, [-100, -100, -100, -100], "it looks at the whole process group");
+  canceller.dispose();
+});
+
+test("confirmStopped reports a forced stop, and nothing when agy survives it", async () => {
+  const killed = stopHarness({ platform: "win32", aliveFor: (calls) => !calls.some(([, force]) => force) });
+  await killed.canceller.onSpawn({ pid: 7, processGroupId: null, startedAt: "now" });
+  killed.controller.abort();
+  assert.equal((await killed.canceller.confirmStopped()).forced, true);
+  assert.deepEqual(killed.calls, [[7, false], [7, true]]);
+  killed.canceller.dispose();
+
+  const stuck = stopHarness({ aliveFor: () => true });
+  await stuck.canceller.onSpawn({ pid: 8, processGroupId: 8, startedAt: "now" });
+  stuck.controller.abort();
+  assert.equal(await stuck.canceller.confirmStopped(), null);
+  stuck.canceller.dispose();
+});
+
+test("confirmStopped acknowledges a run stopped before agy started", async () => {
+  const { controller, canceller, checked } = stopHarness({ aliveFor: () => true });
+  controller.abort();
+  assert.equal((await canceller.confirmStopped()).state, "acknowledged");
+  assert.deepEqual(checked, []);
 });
 
 // ── Fresh-session handoff ───────────────────────────────────────────────────
