@@ -75,7 +75,7 @@ import {
   resolveRepeatFailureLimit,
   type FailureStreak,
 } from "./breaker.js";
-import { createRunCanceller } from "./cancel.js";
+import { createRunCanceller, type StopReceipt } from "./cancel.js";
 import { readGlobalConfigFile } from "./global-config.js";
 import {
   findRejectedMcpServers,
@@ -901,6 +901,7 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
     return exitFailed || statusFailed || missingResult || endedEarly;
   };
 
+  let stopReceipt: StopReceipt | null = null;
   const toResult = (
     attempt: Attempt,
     isRetry: boolean,
@@ -1032,7 +1033,10 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
         model: resolvedModel,
         billingType,
         ...(pricingContext ? { pricingContext } : {}),
-        resultJson: resultJsonFor(attempt),
+        resultJson: {
+          ...resultJsonFor(attempt),
+          ...(stopReceipt ? { executionCancellation: stopReceipt } : {}),
+        },
       };
     }
 
@@ -1278,5 +1282,11 @@ async function executeRun(ctx: AdapterExecutionContext, leases: RunLeases): Prom
     }
   }
 
+  if (canceller.cancelled) {
+    stopReceipt = await canceller.confirmStopped();
+    if (!stopReceipt) {
+      await onLog("stderr", "[paperclip] agy was told to stop, but its process could not be confirmed gone.\n");
+    }
+  }
   return toResult(latest, didRetry, carriedUsage, previousAttempts);
 }

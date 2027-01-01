@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A stopped run now tells Paperclip that agy is really gone
+  (`resultJson.executionCancellation`). Paperclip 2026.1221 waits for that receipt and
+  otherwise answers 409 "provider termination could not be verified". An agent that
+  handed its own task to a reviewer lost the handover that way and started over. The
+  receipt is sent only after the process is confirmed gone.
+
 ### Added
 
 - `supportsToolRefreshOnResume` (while MCP passthrough is on). Paperclip wakes an agent
